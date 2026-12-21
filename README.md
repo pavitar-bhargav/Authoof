@@ -4,7 +4,7 @@
 
 It lowers Python/FastAPI routes, SQLAlchemy queries, and SQL schemas into a language-agnostic IR, compiles each authorization question to SMT-LIB2, and asks Z3 whether an unauthorized access exists. `UNSAT` means proven safe; `SAT` produces a model you can act on; anything it cannot model soundly is reported as `Unmodeled`, never silently passed.
 
-![Authoof demo](https://raw.githubusercontent.com/pavitar-bhargav/Authoof/main/docs/demo.gif)
+![Authoof demo](https://raw.githubusercontent.com/pavitar-bhargav/Authoof/main/docs/demo.gif?v=2)
 
 ## See it catch a real bug
 
