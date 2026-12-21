@@ -1,0 +1,18 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Python / pytest
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# authproof
+.authproof-baseline.json
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/

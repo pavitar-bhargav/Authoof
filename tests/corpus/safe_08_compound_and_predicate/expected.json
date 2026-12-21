@@ -1,0 +1,12 @@
+{
+  "fixture": "safe_08_compound_and_predicate",
+  "description": "Compound and_ predicate checks both invoice id and authenticated tenant.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/invoices/{invoice_id}",
+      "method": "GET",
+      "path": "/api/invoices/{invoice_id}",
+      "outcome": "proven_safe"
+    }
+  ]
+}

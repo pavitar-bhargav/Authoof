@@ -1,0 +1,14 @@
+{
+  "fixture": "vuln_10_router_missing_auth_nested_admin",
+  "description": "Admin APIRouter has no router-level authentication or role dependency.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/admin/users",
+      "method": "GET",
+      "path": "/api/admin/users",
+      "outcome": "proven_violation",
+      "rule_id": "authentication",
+      "summary": "Child route inherits no auth dependency from the admin router and declares none itself."
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "fixture": "vuln_08_permissive_rls_policy",
+  "description": "RLS policy on a tenant table uses USING (true) and WITH CHECK (true).",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/projects/{project_id}",
+      "method": "GET",
+      "path": "/api/projects/{project_id}",
+      "outcome": "proven_violation",
+      "rule_id": "rls-permissive",
+      "summary": "projects_allow_all permits access to every row, so the tenant table is effectively unprotected at the database layer."
+    }
+  ]
+}

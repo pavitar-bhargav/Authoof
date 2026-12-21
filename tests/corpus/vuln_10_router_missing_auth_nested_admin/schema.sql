@@ -1,0 +1,5 @@
+CREATE TABLE users (
+    id SERIAL PRIMARY KEY,
+    org_id INTEGER NOT NULL,
+    role TEXT NOT NULL
+);

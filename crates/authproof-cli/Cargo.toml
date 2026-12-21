@@ -1,0 +1,21 @@
+[package]
+name = "authproof-cli"
+description = "Command-line interface, diagnostics, SARIF/HTML reporters, proof bundles, and MCP server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "authproof"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+
+[dev-dependencies]
+authproof-ir = { version = "0.1.0", path = "../authproof-ir" }
+authproof-parse = { version = "0.1.0", path = "../authproof-parse" }
+authproof-smt = { version = "0.1.0", path = "../authproof-smt" }

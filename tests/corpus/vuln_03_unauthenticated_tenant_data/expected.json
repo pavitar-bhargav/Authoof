@@ -1,0 +1,14 @@
+{
+  "fixture": "vuln_03_unauthenticated_tenant_data",
+  "description": "Private tenant customer data is exposed without an authentication guard.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/customers",
+      "method": "GET",
+      "path": "/api/customers",
+      "outcome": "proven_violation",
+      "rule_id": "authentication",
+      "summary": "Endpoint lacks Depends(get_current_user), so unauthenticated callers can list all customer records."
+    }
+  ]
+}

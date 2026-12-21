@@ -1,0 +1,12 @@
+{
+  "fixture": "safe_01_sqlalchemy2_select_scoped",
+  "description": "SQLAlchemy 2.0 select scopes the invoice lookup to the authenticated user's tenant.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/invoices/{invoice_id}",
+      "method": "GET",
+      "path": "/api/invoices/{invoice_id}",
+      "outcome": "proven_safe"
+    }
+  ]
+}

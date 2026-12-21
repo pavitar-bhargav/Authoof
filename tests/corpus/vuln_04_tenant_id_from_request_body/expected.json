@@ -1,0 +1,14 @@
+{
+  "fixture": "vuln_04_tenant_id_from_request_body",
+  "description": "Tenant id is taken from the request body instead of the authenticated user token.",
+  "expected": [
+    {
+      "endpoint_id": "POST /api/invoices",
+      "method": "POST",
+      "path": "/api/invoices",
+      "outcome": "proven_violation",
+      "rule_id": "tenant-isolation",
+      "summary": "Invoice creation trusts payload.org_id rather than user.org_id, allowing writes into another tenant."
+    }
+  ]
+}

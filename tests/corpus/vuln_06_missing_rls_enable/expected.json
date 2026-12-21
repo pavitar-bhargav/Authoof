@@ -1,0 +1,14 @@
+{
+  "fixture": "vuln_06_missing_rls_enable",
+  "description": "Tenant table lacks ENABLE ROW LEVEL SECURITY even though policy requires RLS.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/ledger/{entry_id}",
+      "method": "GET",
+      "path": "/api/ledger/{entry_id}",
+      "outcome": "proven_violation",
+      "rule_id": "rls-required",
+      "summary": "ledger_entries is accessed while policy requires RLS, but the table never enables row-level security."
+    }
+  ]
+}

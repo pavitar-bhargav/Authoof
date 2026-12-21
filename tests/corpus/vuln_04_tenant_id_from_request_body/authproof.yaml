@@ -1,0 +1,15 @@
+version: 1
+roles:
+  - member
+  - admin
+admin_role: admin
+tenant_tables:
+  - table: invoices
+    tenant_column: org_id
+    owner_column: owner_id
+    require_rls: false
+route_rules:
+  - path: /api/invoices
+    methods: [POST]
+    required_roles: [member, admin]
+custom_invariants: []

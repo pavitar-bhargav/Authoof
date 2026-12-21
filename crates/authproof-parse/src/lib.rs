@@ -1,0 +1,289 @@
+//! Parallel `tree-sitter` and `sqlparser` extractors that lower source files
+//! into `authproof-ir`.
+//!
+//! Parsing stops at the IR boundary: this crate never generates SMT-LIB2 or
+//! talks to an SMT solver.
+
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+mod python;
+mod sql;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use authproof_ir::{EndpointIr, PolicySpec, TableSchema, WorkspaceIr};
+use rayon::prelude::*;
+use thiserror::Error;
+use walkdir::{DirEntry, WalkDir};
+
+use crate::sql::{SqlExtraction, TableDelta};
+
+/// Options controlling workspace discovery.
+#[derive(Debug, Clone)]
+pub struct ParseOptions {
+    /// Directory names (or workspace-relative directory paths) to skip.
+    pub ignored_dirs: Vec<String>,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        Self {
+            ignored_dirs: [
+                ".venv",
+                "venv",
+                "node_modules",
+                "__pycache__",
+                ".git",
+                "tests",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        }
+    }
+}
+
+/// Structured failures raised while discovering or parsing a workspace.
+#[derive(Debug, Error)]
+pub enum ParseError {
+    /// A workspace file could not be read.
+    #[error("failed to read `{path}`: {source}")]
+    Io {
+        /// File that could not be read.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Walking the workspace tree failed.
+    #[error("failed to walk workspace: {0}")]
+    Walk(#[from] walkdir::Error),
+    /// Python source contained a syntax error.
+    #[error("{path}:{line}:{column}: Python syntax error: {message}")]
+    PythonSyntax {
+        /// Source file containing the error.
+        path: PathBuf,
+        /// One-based line number.
+        line: usize,
+        /// One-based column number.
+        column: usize,
+        /// Description of the unexpected or missing syntax.
+        message: String,
+    },
+    /// SQL source could not be parsed.
+    #[error("{path}:{line}: SQL parse error: {message}")]
+    Sql {
+        /// Source file containing the error.
+        path: PathBuf,
+        /// One-based line where the offending statement starts.
+        line: usize,
+        /// Parser diagnostic.
+        message: String,
+    },
+    /// A bundled parser grammar failed to initialize.
+    #[error("failed to initialize the {parser} parser: {message}")]
+    ParserSetup {
+        /// Parser language name.
+        parser: &'static str,
+        /// Grammar loading error.
+        message: String,
+    },
+}
+
+/// Parse every Python and SQL file under `root` into deterministic workspace IR.
+///
+/// Endpoints are ordered by source location and id; tables are ordered by name;
+/// security-definer functions are sorted and deduplicated.
+pub fn parse_workspace(root: &Path, policy: &PolicySpec) -> Result<WorkspaceIr, ParseError> {
+    parse_workspace_with_options(root, policy, &ParseOptions::default())
+}
+
+/// Parse a workspace using an explicit discovery configuration.
+pub fn parse_workspace_with_options(
+    root: &Path,
+    policy: &PolicySpec,
+    options: &ParseOptions,
+) -> Result<WorkspaceIr, ParseError> {
+    let files = discover_files(root, options)?;
+    let results: Vec<Result<FileExtraction, ParseError>> = files
+        .par_iter()
+        .map(|file| extract_file(file, policy))
+        .collect();
+    let mut accumulator = Accumulator::default();
+    for result in results {
+        accumulator.add(result?);
+    }
+    Ok(accumulator.finish())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SourceKind {
+    Python,
+    Sql,
+}
+
+struct SourceFile {
+    relative: PathBuf,
+    full: PathBuf,
+    kind: SourceKind,
+}
+
+fn discover_files(root: &Path, options: &ParseOptions) -> Result<Vec<SourceFile>, ParseError> {
+    let mut files = Vec::new();
+    let walker = WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|entry| !is_ignored_directory(entry, root, options));
+    for entry in walker {
+        let entry = entry?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Some(kind) = source_kind(entry.path()) else {
+            continue;
+        };
+        let relative = entry
+            .path()
+            .strip_prefix(root)
+            .unwrap_or(entry.path())
+            .to_path_buf();
+        files.push(SourceFile {
+            relative,
+            full: entry.path().to_path_buf(),
+            kind,
+        });
+    }
+    files.sort_by(|left, right| left.relative.cmp(&right.relative));
+    Ok(files)
+}
+
+fn source_kind(path: &Path) -> Option<SourceKind> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "py" => Some(SourceKind::Python),
+        "sql" => Some(SourceKind::Sql),
+        _ => None,
+    }
+}
+
+fn is_ignored_directory(entry: &DirEntry, root: &Path, options: &ParseOptions) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_dir() {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy();
+    let relative = entry
+        .path()
+        .strip_prefix(root)
+        .unwrap_or(entry.path())
+        .to_string_lossy()
+        .replace('\\', "/");
+    options.ignored_dirs.iter().any(|ignored| {
+        let normalized = ignored.trim().trim_matches('/');
+        if normalized.is_empty() {
+            return false;
+        }
+        name == normalized
+            || relative == normalized
+            || relative.starts_with(&format!("{normalized}/"))
+    })
+}
+
+#[derive(Default)]
+struct FileExtraction {
+    endpoints: Vec<EndpointIr>,
+    tables: Vec<TableDelta>,
+    security_definer_functions: Vec<String>,
+}
+
+fn extract_file(file: &SourceFile, policy: &PolicySpec) -> Result<FileExtraction, ParseError> {
+    let source = fs::read_to_string(&file.full).map_err(|source| ParseError::Io {
+        path: file.full.clone(),
+        source,
+    })?;
+    match file.kind {
+        SourceKind::Python => {
+            let endpoints = python::extract_file(&file.relative, &source, policy)?;
+            Ok(FileExtraction {
+                endpoints,
+                ..FileExtraction::default()
+            })
+        }
+        SourceKind::Sql => {
+            let SqlExtraction {
+                tables,
+                security_definer_functions,
+            } = sql::extract_file(&file.relative, &source)?;
+            Ok(FileExtraction {
+                tables,
+                security_definer_functions,
+                ..FileExtraction::default()
+            })
+        }
+    }
+}
+
+#[derive(Default)]
+struct Accumulator {
+    endpoints: Vec<EndpointIr>,
+    tables: BTreeMap<String, TableSchema>,
+    security_definer_functions: Vec<String>,
+}
+
+impl Accumulator {
+    fn add(&mut self, extraction: FileExtraction) {
+        self.endpoints.extend(extraction.endpoints);
+        for table in extraction.tables {
+            self.merge_table(table);
+        }
+        self.security_definer_functions
+            .extend(extraction.security_definer_functions);
+    }
+
+    fn merge_table(&mut self, delta: TableDelta) {
+        if let Some(existing) = self.tables.get_mut(&delta.name) {
+            for column in delta.columns {
+                if !existing.columns.contains(&column) {
+                    existing.columns.push(column);
+                }
+            }
+            if let Some(enabled) = delta.rls_enabled {
+                existing.rls_enabled = enabled;
+            }
+            if let Some(forced) = delta.rls_forced {
+                existing.rls_forced = forced;
+            }
+            existing.policies.extend(delta.policies);
+            return;
+        }
+        self.tables.insert(
+            delta.name.clone(),
+            TableSchema {
+                name: delta.name,
+                columns: delta.columns,
+                rls_enabled: delta.rls_enabled.unwrap_or(false),
+                rls_forced: delta.rls_forced.unwrap_or(false),
+                policies: delta.policies,
+                span: delta.span,
+            },
+        );
+    }
+
+    fn finish(mut self) -> WorkspaceIr {
+        self.endpoints.sort_by(|left, right| {
+            left.span
+                .file
+                .cmp(&right.span.file)
+                .then(left.span.line.cmp(&right.span.line))
+                .then(left.span.column.cmp(&right.span.column))
+                .then(left.id.cmp(&right.id))
+        });
+        self.security_definer_functions.sort();
+        self.security_definer_functions.dedup();
+        WorkspaceIr {
+            endpoints: self.endpoints,
+            tables: self.tables.into_values().collect(),
+            security_definer_functions: self.security_definer_functions,
+        }
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "fixture": "safe_09_filter_by_scoped_lookup",
+  "description": "filter_by lookup constrains both invoice id and the authenticated user's org_id.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/invoices/{invoice_id}",
+      "method": "GET",
+      "path": "/api/invoices/{invoice_id}",
+      "outcome": "proven_safe"
+    }
+  ]
+}

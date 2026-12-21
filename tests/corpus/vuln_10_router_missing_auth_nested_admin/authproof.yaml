@@ -1,0 +1,11 @@
+version: 1
+roles:
+  - member
+  - admin
+admin_role: admin
+tenant_tables: []
+route_rules:
+  - path: /api/admin/*
+    methods: [GET, POST, PUT, PATCH, DELETE]
+    required_roles: [admin]
+custom_invariants: []

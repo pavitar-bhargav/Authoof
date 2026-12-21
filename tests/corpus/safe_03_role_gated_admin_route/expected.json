@@ -1,0 +1,12 @@
+{
+  "fixture": "safe_03_role_gated_admin_route",
+  "description": "Admin route depends on require_role(\"admin\") and rejects non-admin users.",
+  "expected": [
+    {
+      "endpoint_id": "DELETE /api/admin/users/{user_id}",
+      "method": "DELETE",
+      "path": "/api/admin/users/{user_id}",
+      "outcome": "proven_safe"
+    }
+  ]
+}

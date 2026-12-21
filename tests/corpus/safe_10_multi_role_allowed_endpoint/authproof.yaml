@@ -1,0 +1,18 @@
+version: 1
+roles:
+  - member
+  - billing_manager
+  - admin
+admin_role: admin
+role_hierarchy:
+  - role: admin
+    inherits: [billing_manager]
+tenant_tables:
+  - table: billing_reports
+    tenant_column: org_id
+    require_rls: false
+route_rules:
+  - path: /api/billing/reports
+    methods: [GET]
+    required_roles: [admin, billing_manager]
+custom_invariants: []

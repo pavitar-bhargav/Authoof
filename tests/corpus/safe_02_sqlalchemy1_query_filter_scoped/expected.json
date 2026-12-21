@@ -1,0 +1,12 @@
+{
+  "fixture": "safe_02_sqlalchemy1_query_filter_scoped",
+  "description": "SQLAlchemy 1.x query.filter scopes invoice listing by current_user.org_id.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/invoices",
+      "method": "GET",
+      "path": "/api/invoices",
+      "outcome": "proven_safe"
+    }
+  ]
+}

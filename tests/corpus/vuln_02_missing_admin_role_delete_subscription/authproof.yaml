@@ -1,0 +1,17 @@
+version: 1
+roles:
+  - member
+  - admin
+admin_role: admin
+role_hierarchy:
+  - role: admin
+    inherits: [member]
+tenant_tables:
+  - table: subscriptions
+    tenant_column: org_id
+    require_rls: false
+route_rules:
+  - path: /api/billing/subscription
+    methods: [DELETE]
+    required_roles: [admin]
+custom_invariants: []

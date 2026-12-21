@@ -1,0 +1,12 @@
+{
+  "fixture": "safe_06_public_catalog_endpoint",
+  "description": "Read-only catalog endpoint is explicitly allowed to be public in policy.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/catalog",
+      "method": "GET",
+      "path": "/api/catalog",
+      "outcome": "proven_safe"
+    }
+  ]
+}

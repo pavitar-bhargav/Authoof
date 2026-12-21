@@ -1,0 +1,12 @@
+{
+  "fixture": "safe_07_postgres_rls_enforced",
+  "description": "Tenant table enforces RLS with current_setting('app.org_id') and uses a regular session.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/notes/{note_id}",
+      "method": "GET",
+      "path": "/api/notes/{note_id}",
+      "outcome": "proven_safe"
+    }
+  ]
+}

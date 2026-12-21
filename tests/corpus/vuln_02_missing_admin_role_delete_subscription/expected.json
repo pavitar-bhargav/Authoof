@@ -1,0 +1,14 @@
+{
+  "fixture": "vuln_02_missing_admin_role_delete_subscription",
+  "description": "Authenticated member can cancel the tenant subscription because the handler has no admin role check.",
+  "expected": [
+    {
+      "endpoint_id": "DELETE /api/billing/subscription",
+      "method": "DELETE",
+      "path": "/api/billing/subscription",
+      "outcome": "proven_violation",
+      "rule_id": "role-enforcement",
+      "summary": "Handler requires authentication only, allowing a member to perform an admin-only subscription deletion."
+    }
+  ]
+}

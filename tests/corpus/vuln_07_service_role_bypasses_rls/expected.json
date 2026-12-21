@@ -1,0 +1,14 @@
+{
+  "fixture": "vuln_07_service_role_bypasses_rls",
+  "description": "Endpoint uses a service_role session that bypasses an otherwise valid RLS policy.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/documents/{document_id}",
+      "method": "GET",
+      "path": "/api/documents/{document_id}",
+      "outcome": "proven_violation",
+      "rule_id": "rls-bypass",
+      "summary": "Handler depends on get_service_db using service_role, which bypasses the documents RLS policy."
+    }
+  ]
+}

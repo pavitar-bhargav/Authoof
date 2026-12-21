@@ -1,0 +1,12 @@
+{
+  "fixture": "safe_10_multi_role_allowed_endpoint",
+  "description": "Endpoint allows admin or billing_manager through require_any_role, matching policy.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/billing/reports",
+      "method": "GET",
+      "path": "/api/billing/reports",
+      "outcome": "proven_safe"
+    }
+  ]
+}

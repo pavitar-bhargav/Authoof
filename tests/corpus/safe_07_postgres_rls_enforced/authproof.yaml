@@ -1,0 +1,15 @@
+version: 1
+roles:
+  - member
+  - admin
+admin_role: admin
+tenant_tables:
+  - table: notes
+    tenant_column: org_id
+    owner_column: owner_id
+    require_rls: true
+route_rules:
+  - path: /api/notes/*
+    methods: [GET]
+    required_roles: [member, admin]
+custom_invariants: []

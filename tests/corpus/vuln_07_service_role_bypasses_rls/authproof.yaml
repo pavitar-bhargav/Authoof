@@ -1,0 +1,15 @@
+version: 1
+roles:
+  - member
+  - admin
+admin_role: admin
+tenant_tables:
+  - table: documents
+    tenant_column: org_id
+    owner_column: owner_id
+    require_rls: true
+route_rules:
+  - path: /api/documents/*
+    methods: [GET]
+    required_roles: [member, admin]
+custom_invariants: []

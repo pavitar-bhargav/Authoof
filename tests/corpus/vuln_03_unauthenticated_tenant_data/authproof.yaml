@@ -1,0 +1,11 @@
+version: 1
+roles:
+  - member
+  - admin
+admin_role: admin
+tenant_tables: []
+route_rules:
+  - path: /api/customers
+    methods: [GET]
+    required_roles: [member, admin]
+custom_invariants: []

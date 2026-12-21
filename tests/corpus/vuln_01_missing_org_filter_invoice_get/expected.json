@@ -1,0 +1,14 @@
+{
+  "fixture": "vuln_01_missing_org_filter_invoice_get",
+  "description": "Invoice lookup filters by primary key but omits the tenant predicate (BOLA/IDOR).",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/invoices/{invoice_id}",
+      "method": "GET",
+      "path": "/api/invoices/{invoice_id}",
+      "outcome": "proven_violation",
+      "rule_id": "tenant-isolation",
+      "summary": "Authenticated member can read any tenant's invoice because the query filters only by invoice_id."
+    }
+  ]
+}

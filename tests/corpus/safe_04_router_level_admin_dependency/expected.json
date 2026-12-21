@@ -1,0 +1,12 @@
+{
+  "fixture": "safe_04_router_level_admin_dependency",
+  "description": "APIRouter-level dependency require_admin protects every child route.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/admin/audit-log",
+      "method": "GET",
+      "path": "/api/admin/audit-log",
+      "outcome": "proven_safe"
+    }
+  ]
+}

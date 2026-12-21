@@ -1,0 +1,14 @@
+{
+  "fixture": "vuln_05_missing_tenant_predicate_status_filter",
+  "description": "SQLAlchemy filter combines invoice_id and status but omits the tenant predicate.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/invoices/{invoice_id}",
+      "method": "GET",
+      "path": "/api/invoices/{invoice_id}",
+      "outcome": "proven_violation",
+      "rule_id": "tenant-isolation",
+      "summary": "Compound filter constrains id and status but never compares org_id to user.org_id."
+    }
+  ]
+}

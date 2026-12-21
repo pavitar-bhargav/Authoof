@@ -1,0 +1,12 @@
+{
+  "fixture": "safe_05_tenant_filter_helper_function",
+  "description": "Handler applies the tenant predicate through the scoped_invoices helper.",
+  "expected": [
+    {
+      "endpoint_id": "GET /api/invoices/{invoice_id}",
+      "method": "GET",
+      "path": "/api/invoices/{invoice_id}",
+      "outcome": "proven_safe"
+    }
+  ]
+}

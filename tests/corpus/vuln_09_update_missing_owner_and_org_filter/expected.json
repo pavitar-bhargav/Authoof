@@ -1,0 +1,14 @@
+{
+  "fixture": "vuln_09_update_missing_owner_and_org_filter",
+  "description": "UPDATE handler fetches the row by id without checking owner_id or org_id.",
+  "expected": [
+    {
+      "endpoint_id": "PUT /api/invoices/{invoice_id}",
+      "method": "PUT",
+      "path": "/api/invoices/{invoice_id}",
+      "outcome": "proven_violation",
+      "rule_id": "tenant-isolation",
+      "summary": "Any authenticated member can update another tenant's invoice because the lookup filters only by primary key."
+    }
+  ]
+}
