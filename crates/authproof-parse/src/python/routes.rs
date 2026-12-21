@@ -85,6 +85,8 @@ pub(crate) fn extract<'a>(root: Node<'a>, ctx: &ModuleCtx<'a>) -> Vec<EndpointIr
                     accesses: analysis.accesses.clone(),
                     span: ast::span(definition, &ctx.file),
                     unmodeled_notes: analysis.notes.clone(),
+                    session_gucs: analysis.session_gucs.clone(),
+                    referenced_functions: analysis.referenced_functions.clone(),
                 });
             }
         }

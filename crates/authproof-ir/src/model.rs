@@ -54,6 +54,8 @@ pub enum FieldRef {
     PathParam(String),
     /// A field read from the parsed request body.
     RequestBodyField(String),
+    /// A PostgreSQL session setting read through `current_setting(...)`.
+    Guc(String),
     /// A constant embedded in the filter expression.
     Literal(LiteralValue),
 }
@@ -103,6 +105,29 @@ pub struct DataAccess {
     pub span: SourceSpan,
 }
 
+/// Where a handler assigns a PostgreSQL session GUC used by RLS policies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionGucValue {
+    /// The GUC is assigned from an attribute of the authenticated user.
+    UserField(String),
+    /// The GUC is assigned from a parsed request body field.
+    RequestBodyField(String),
+    /// The GUC is assigned from a route path parameter.
+    PathParam(String),
+    /// The GUC is assigned from request-controlled or otherwise untrusted data.
+    Untrusted,
+}
+
+/// A session GUC assigned by a route handler before issuing queries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGucBinding {
+    /// Setting name as referenced by `current_setting`, for example `app.org_id`.
+    pub name: String,
+    /// Provenance of the value assigned to the setting.
+    pub value: SessionGucValue,
+}
+
 /// A route handler and the authorization facts observed in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointIr {
@@ -116,6 +141,12 @@ pub struct EndpointIr {
     pub span: SourceSpan,
     /// Constructs in the handler that could not be modeled soundly.
     pub unmodeled_notes: Vec<String>,
+    /// Session GUCs assigned by the handler before issuing queries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_gucs: Vec<SessionGucBinding>,
+    /// SQL functions referenced by the handler's raw SQL or query expressions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced_functions: Vec<String>,
 }
 
 /// A PostgreSQL row-level security policy attached to a table.

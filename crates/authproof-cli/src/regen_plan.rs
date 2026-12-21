@@ -121,6 +121,7 @@ fn collect_bindings(
                     FieldRef::UserField(_)
                     | FieldRef::ResourceField { .. }
                     | FieldRef::PathParam(_)
+                    | FieldRef::Guc(_)
                     | FieldRef::Literal(_) => {}
                 }
             }
@@ -165,6 +166,7 @@ fn record_field_literal(
         FieldRef::UserField(_)
         | FieldRef::ResourceField { .. }
         | FieldRef::PathParam(_)
+        | FieldRef::Guc(_)
         | FieldRef::Literal(_) => {}
     }
 }

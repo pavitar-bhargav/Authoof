@@ -4,7 +4,7 @@
 
 It lowers Python/FastAPI routes, SQLAlchemy queries, and SQL schemas into a language-agnostic IR, compiles each authorization question to SMT-LIB2, and asks Z3 whether an unauthorized access exists. `UNSAT` means proven safe; `SAT` produces a model you can act on; anything it cannot model soundly is reported as `Unmodeled`, never silently passed.
 
-![Authoof demo](docs/demo.gif)
+![Authoof demo](https://raw.githubusercontent.com/pavitar-bhargav/Authoof/main/docs/demo.gif)
 
 ## See it catch a real bug
 
@@ -108,7 +108,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: pavitar-bhargav/Authoof@v0.1.0
+      - uses: pavitar-bhargav/Authoof@v0.1.1
         with:
           path: .
           config: authoof.yaml
@@ -151,15 +151,15 @@ The bundle records the commit SHA, policy SHA-256, per-endpoint verdicts, SMT-LI
 
 **What it proves.** For each modeled endpoint, relative to your `authoof.yaml` policy and the project's SQL schema, Authoof proves one of:
 
-- `Verified` (Z3 `UNSAT`): no request satisfying the route guards and policy can access a row outside the caller's tenant (or violate the configured role/RLS requirement). Vacuity checks reject contradictory filters that would otherwise produce an empty, meaningless proof.
-- `Violated` (Z3 `SAT`): a concrete counter-example (roles, tenant ids, accessed row, bypass flags) exists.
+- `ProvenSafe` (Z3 `UNSAT`): no request satisfying the route guards and policy can access a row outside the caller's tenant (or violate the configured role/RLS requirement). Vacuity checks reject contradictory filters that would otherwise produce an empty, meaningless proof.
+- `ProvenViolation` (Z3 `SAT`): a concrete counter-example (roles, tenant ids, accessed row, bypass flags) exists.
 - `Unmodeled`: the code uses a construct or pattern that cannot be lowered soundly, with an explicit reason.
 
 **What it does not prove.**
 
 - It is not a general-purpose SAST tool. It does not check SQL injection, XSS, authentication implementation, secrets, or business logic outside the policy's role and tenant predicates.
 - It models the supported adapter surface: Python `FastAPI` routes (decorators, `APIRouter` prefixes, dependencies, guards), `SQLAlchemy` queries (`Query`/`select`/`update`/`delete`), and SQL files parsed with `sqlparser` (schemas, migrations, PostgreSQL RLS policies). Other languages, frameworks, and unreachable/unsupported ORM patterns are not silently accepted; they appear as `Unmodeled` when encountered on a discovered endpoint.
-- Dynamic SQL, unresolved helper indirection beyond the supported analysis, opaque filters, and solver timeouts are `Unmodeled` — never counted as `Verified`. Summary output always accounts for them separately; pass `--strict-unmodeled` in CI to fail on any of them.
+- Dynamic SQL, unresolved helper indirection beyond the supported analysis, opaque filters, and solver timeouts are `Unmodeled` — never counted as `ProvenSafe`. Summary output always accounts for them separately; pass `--strict-unmodeled` in CI to fail on any of them.
 - The proof is as accurate as the declared policy. Tables or routes omitted from `authoof.yaml`, wrong tenant columns, or misconfigured exemptions are outside what Z3 checks. `authoof init` drafts a starting point; review it.
 - Runtime semantics not represented in the IR (database triggers, application middleware outside the analyzed route graph, serialization, concurrency) are outside the model. Z3 reasons over the encoded authorization predicates, not over a full execution of the Python interpreter or database.
 
@@ -206,8 +206,8 @@ Measured on Apple Silicon macOS (optimized bench profile):
 
 ## Development
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for adding framework/language adapters and running the workspace checks. Report security issues per [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](https://github.com/pavitar-bhargav/Authoof/blob/main/CONTRIBUTING.md) for adding framework/language adapters and running the workspace checks. Report security issues per [SECURITY.md](https://github.com/pavitar-bhargav/Authoof/blob/main/SECURITY.md).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/pavitar-bhargav/Authoof/blob/main/LICENSE).

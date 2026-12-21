@@ -1,6 +1,11 @@
 //! SMT-LIB2 query planning for one endpoint.
 
-use authproof_ir::{AuthGuard, DataAccess, EndpointIr, PolicySpec, WorkspaceIr};
+use std::collections::BTreeSet;
+
+use authproof_ir::{
+    AuthGuard, DataAccess, EndpointIr, FieldRef, PolicySpec, Predicate, QueryOp, TableSchema,
+    WorkspaceIr,
+};
 
 use crate::expr::{Query, QueryBuilder, SymbolicContext, conjoin, lower_predicate};
 use crate::rls::effective_rls_expr;
@@ -37,7 +42,7 @@ pub fn compile_endpoint_scripts(
         .chain(compiled.vacuity_checks)
         .map(|check| CompiledScript {
             label: check.label.clone(),
-            rule_id: check.rule_id.map(str::to_owned),
+            rule_id: check.rule_id.clone(),
             script: check.query.render_smt2(&check.label, timeout_ms),
         })
         .collect()
@@ -46,7 +51,7 @@ pub fn compile_endpoint_scripts(
 /// One SMT query plus the metadata needed to explain a violation.
 #[derive(Debug, Clone)]
 pub(crate) struct CheckPlan {
-    pub(crate) rule_id: Option<&'static str>,
+    pub(crate) rule_id: Option<String>,
     pub(crate) label: String,
     pub(crate) summary: String,
     pub(crate) query: Query,
@@ -74,11 +79,13 @@ pub(crate) fn compile_endpoint(
     policy: &PolicySpec,
 ) -> CompiledEndpoint {
     let allow_other_role = endpoint_references_undeclared_role(policy, endpoint);
-    let ctx = SymbolicContext::new(policy, workspace, allow_other_role);
+    let ctx = SymbolicContext::new(policy, workspace, allow_other_role, &endpoint.session_gucs);
     let mut plan = CompiledEndpoint::default();
     for note in &endpoint.unmodeled_notes {
         plan.push_issue(note.clone());
     }
+    push_security_definer_issues(endpoint, workspace, &mut plan);
+    compile_custom_invariants(endpoint, &ctx, &mut plan);
 
     let guards_expr = match compile_guards(&ctx, &endpoint.guards) {
         Ok(expression) => expression,
@@ -120,6 +127,66 @@ pub(crate) fn compile_endpoint(
     plan
 }
 
+fn compile_custom_invariants(
+    endpoint: &EndpointIr,
+    ctx: &SymbolicContext<'_>,
+    plan: &mut CompiledEndpoint,
+) {
+    for invariant in &ctx.policy.custom_invariants {
+        let expression = invariant.expression.trim();
+        if expression.eq_ignore_ascii_case("true") {
+            continue;
+        }
+        if expression.eq_ignore_ascii_case("false") {
+            // Violation checks are SAT queries: an always-false invariant fails
+            // under the base symbolic constraints without any extra assumption.
+            let builder = QueryBuilder::new(ctx, false);
+            plan.violation_checks.push(CheckPlan {
+                rule_id: Some(invariant.id.clone()),
+                label: format!("{} [custom-invariant] {}", endpoint.id, invariant.id),
+                summary: format!(
+                    "Custom invariant `{}` failed for endpoint `{}`: {}",
+                    invariant.id, endpoint.id, invariant.description
+                ),
+                query: builder.finish(),
+            });
+            continue;
+        }
+        plan.push_issue(format!(
+            "custom_invariant '{}' expression is not yet supported by the SMT compiler",
+            invariant.id
+        ));
+    }
+}
+
+fn push_security_definer_issues(
+    endpoint: &EndpointIr,
+    workspace: &WorkspaceIr,
+    plan: &mut CompiledEndpoint,
+) {
+    for reference in &endpoint.referenced_functions {
+        let short = short_function_name(reference);
+        if workspace
+            .security_definer_functions
+            .iter()
+            .any(|definer| short_function_name(definer).eq_ignore_ascii_case(short))
+        {
+            plan.push_issue(format!(
+                "references SECURITY DEFINER function '{reference}' which may bypass RLS"
+            ));
+        }
+    }
+}
+
+fn short_function_name(name: &str) -> &str {
+    name.trim()
+        .trim_matches('"')
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .trim_matches('"')
+}
+
 fn push_route_checks(
     endpoint: &EndpointIr,
     ctx: &SymbolicContext<'_>,
@@ -132,7 +199,7 @@ fn push_route_checks(
     builder.assert_expr(guards_expr.to_owned());
     builder.assert_expr("(not user_authenticated)");
     plan.violation_checks.push(CheckPlan {
-        rule_id: Some("authentication"),
+        rule_id: Some("authentication".to_owned()),
         label: format!("{} [authentication] rule #{rule_index}", endpoint.id),
         summary: format!(
             "Endpoint `{}` is reachable without authentication, but policy requires an authenticated caller for `{}`.",
@@ -149,7 +216,7 @@ fn push_route_checks(
     builder.assert_expr(guards_expr.to_owned());
     builder.assert_expr(format!("(not {allowed})"));
     plan.violation_checks.push(CheckPlan {
-        rule_id: Some("role-enforcement"),
+        rule_id: Some("role-enforcement".to_owned()),
         label: format!("{} [role-enforcement] rule #{rule_index}", endpoint.id),
         summary: format!(
             "Endpoint `{}` permits a role outside the policy's allowed roles [{}] for `{}`.",
@@ -159,6 +226,47 @@ fn push_route_checks(
         ),
         query: builder.finish(),
     });
+}
+
+fn resolve_access_gucs(
+    ctx: &SymbolicContext<'_>,
+    access: &DataAccess,
+    schema: Option<&TableSchema>,
+    location: &str,
+    plan: &mut CompiledEndpoint,
+) -> (bool, bool) {
+    let mut access_gucs = BTreeSet::new();
+    for filter in &access.filters {
+        collect_predicate_gucs(filter, &mut access_gucs);
+    }
+    let mut access_gucs_resolved = true;
+    for name in &access_gucs {
+        if !ctx.session_guc_is_resolved(name) {
+            access_gucs_resolved = false;
+            plan.push_issue(format!(
+                "session GUC `{name}` referenced by access to `{}` at {location} is not bound by the handler or listed in trusted_session_gucs",
+                access.table
+            ));
+        }
+    }
+    let mut rls_gucs_resolved = true;
+    if let Some(schema) = schema
+        && schema.rls_enabled
+        && !access.uses_service_role
+    {
+        let mut policy_gucs = BTreeSet::new();
+        collect_rls_policy_gucs(schema, access.op, &mut policy_gucs);
+        for name in policy_gucs {
+            if !ctx.session_guc_is_resolved(&name) {
+                plan.push_issue(format!(
+                    "RLS policy on `{}` references session GUC `{name}` that is not bound by the handler or listed in trusted_session_gucs",
+                    access.table
+                ));
+                rls_gucs_resolved = false;
+            }
+        }
+    }
+    (access_gucs_resolved, rls_gucs_resolved)
 }
 
 fn compile_access(
@@ -172,6 +280,8 @@ fn compile_access(
     let location = format!("{}:{}", access.span.file.display(), access.span.line);
     let tenant_rule = ctx.tenant_rule(&access.table);
     let schema = ctx.table_schema(&access.table);
+    let (access_gucs_resolved, rls_gucs_resolved) =
+        resolve_access_gucs(ctx, access, schema, &location, plan);
     if access.is_raw_dynamic_sql {
         plan.push_issue(format!(
             "raw dynamic SQL access to `{}` at {location} cannot be modeled soundly",
@@ -190,21 +300,29 @@ fn compile_access(
         if let Some(schema) = schema {
             let mut builder = QueryBuilder::new(ctx, access.uses_service_role);
             builder.assert_expr(guards_expr.to_owned());
-            let mut modeled = true;
-            for filter in &access.filters {
-                match lower_predicate(&mut builder, filter) {
-                    Ok(expression) => builder.assert_expr(expression),
-                    Err(opaque) => {
-                        plan.push_issue(format!(
-                            "opaque SQL predicate `{opaque}` on access to `{}` at {location} cannot be modeled soundly",
-                            access.table
-                        ));
-                        modeled = false;
-                        break;
+            let mut modeled = access_gucs_resolved;
+            if modeled {
+                for filter in &access.filters {
+                    match lower_predicate(&mut builder, filter) {
+                        Ok(expression) => builder.assert_expr(expression),
+                        Err(opaque) => {
+                            plan.push_issue(format!(
+                                "opaque SQL predicate `{opaque}` on access to `{}` at {location} cannot be modeled soundly",
+                                access.table
+                            ));
+                            modeled = false;
+                            break;
+                        }
                     }
                 }
             }
-            if modeled && schema.rls_enabled && !access.uses_service_role {
+            if schema.rls_enabled && !access.uses_service_role && !rls_gucs_resolved {
+                modeled = false;
+            } else if modeled
+                && schema.rls_enabled
+                && !access.uses_service_role
+                && rls_gucs_resolved
+            {
                 match effective_rls_expr(&mut builder, schema, access.op) {
                     Ok(expression) => builder.assert_expr(expression),
                     Err(opaque) => {
@@ -226,7 +344,7 @@ fn compile_access(
         let mut builder = template.clone();
         builder.assert_expr(tenant_forbidden_expr(ctx));
         plan.violation_checks.push(CheckPlan {
-            rule_id: Some("tenant-isolation"),
+            rule_id: Some("tenant-isolation".to_owned()),
             label: format!(
                 "{} [tenant-isolation] access #{access_index} {}",
                 endpoint.id, access.table
@@ -239,7 +357,15 @@ fn compile_access(
         });
     }
 
-    push_rls_checks(endpoint, ctx, guards_expr, access, access_index, plan);
+    push_rls_checks(
+        endpoint,
+        ctx,
+        guards_expr,
+        access,
+        access_index,
+        rls_gucs_resolved,
+        plan,
+    );
 
     if let Some(template) = modeled_template {
         let mut builder = template;
@@ -262,6 +388,7 @@ fn push_rls_checks(
     guards_expr: &str,
     access: &DataAccess,
     access_index: usize,
+    rls_gucs_resolved: bool,
     plan: &mut CompiledEndpoint,
 ) {
     let Some(rule) = ctx.tenant_rule(&access.table) else {
@@ -274,7 +401,7 @@ fn push_rls_checks(
     if let Some(schema) = schema {
         if !schema.rls_enabled {
             plan.violation_checks.push(CheckPlan {
-                rule_id: Some("rls-required"),
+                rule_id: Some("rls-required".to_owned()),
                 label: format!(
                     "{} [rls-required] access #{access_index} {}",
                     endpoint.id, access.table
@@ -289,7 +416,7 @@ fn push_rls_checks(
     }
     if access.uses_service_role {
         plan.violation_checks.push(CheckPlan {
-            rule_id: Some("rls-bypass"),
+            rule_id: Some("rls-bypass".to_owned()),
             label: format!(
                 "{} [rls-bypass] access #{access_index} {}",
                 endpoint.id, access.table
@@ -302,7 +429,7 @@ fn push_rls_checks(
         });
     }
     if let Some(schema) = schema {
-        if schema.rls_enabled {
+        if schema.rls_enabled && rls_gucs_resolved {
             let mut builder = QueryBuilder::new(ctx, false);
             builder.assert_expr(guards_expr.to_owned());
             match effective_rls_expr(&mut builder, schema, access.op) {
@@ -310,7 +437,7 @@ fn push_rls_checks(
                     builder.assert_expr(expression);
                     builder.assert_expr(CROSS_ORG);
                     plan.violation_checks.push(CheckPlan {
-                        rule_id: Some("rls-permissive"),
+                        rule_id: Some("rls-permissive".to_owned()),
                         label: format!(
                             "{} [rls-permissive] access #{access_index} {}",
                             endpoint.id, access.table
@@ -326,6 +453,59 @@ fn push_rls_checks(
                     "opaque RLS predicate `{opaque}` on table `{}` cannot be modeled soundly",
                     access.table
                 )),
+            }
+        }
+    }
+}
+
+fn collect_predicate_gucs(predicate: &Predicate, names: &mut BTreeSet<String>) {
+    match predicate {
+        Predicate::Eq(left, right) | Predicate::Neq(left, right) => {
+            collect_field_guc(left, names);
+            collect_field_guc(right, names);
+        }
+        Predicate::In(field, _) => collect_field_guc(field, names),
+        Predicate::And(items) | Predicate::Or(items) => {
+            for item in items {
+                collect_predicate_gucs(item, names);
+            }
+        }
+        Predicate::Not(inner) => collect_predicate_gucs(inner, names),
+        Predicate::Const(_) | Predicate::Opaque(_) => {}
+    }
+}
+
+fn collect_field_guc(field: &FieldRef, names: &mut BTreeSet<String>) {
+    if let FieldRef::Guc(name) = field {
+        names.insert(name.clone());
+    }
+}
+
+fn collect_rls_policy_gucs(schema: &TableSchema, op: QueryOp, names: &mut BTreeSet<String>) {
+    for policy in schema.policies.iter().filter(|policy| {
+        policy.table == schema.name && (policy.command == op || policy.command == QueryOp::All)
+    }) {
+        match op {
+            QueryOp::Select | QueryOp::Delete => {
+                if let Some(predicate) = policy.using_expr.as_ref() {
+                    collect_predicate_gucs(predicate, names);
+                }
+            }
+            QueryOp::Insert => match policy.with_check_expr.as_ref() {
+                Some(predicate) => collect_predicate_gucs(predicate, names),
+                None => {
+                    if let Some(predicate) = policy.using_expr.as_ref() {
+                        collect_predicate_gucs(predicate, names);
+                    }
+                }
+            },
+            QueryOp::Update | QueryOp::All => {
+                if let Some(predicate) = policy.using_expr.as_ref() {
+                    collect_predicate_gucs(predicate, names);
+                }
+                if let Some(predicate) = policy.with_check_expr.as_ref() {
+                    collect_predicate_gucs(predicate, names);
+                }
             }
         }
     }

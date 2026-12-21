@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use authproof_ir::{
-    FieldRef, LiteralValue, PolicySpec, Predicate, TableSchema, TenantTableRule, WorkspaceIr,
+    FieldRef, LiteralValue, PolicySpec, Predicate, SessionGucBinding, SessionGucValue, TableSchema,
+    TenantTableRule, WorkspaceIr,
 };
 
 /// SMT-LIB2 sorts used by the symbolic model.
@@ -55,6 +56,7 @@ pub(crate) struct SymbolicContext<'a> {
     pub(crate) allow_other_role: bool,
     tenant_rules: BTreeMap<&'a str, &'a TenantTableRule>,
     table_schemas: BTreeMap<&'a str, &'a TableSchema>,
+    session_gucs: BTreeMap<&'a str, &'a SessionGucValue>,
 }
 
 impl<'a> SymbolicContext<'a> {
@@ -62,6 +64,7 @@ impl<'a> SymbolicContext<'a> {
         policy: &'a PolicySpec,
         workspace: &'a WorkspaceIr,
         allow_other_role: bool,
+        session_gucs: &'a [SessionGucBinding],
     ) -> Self {
         let tenant_rules = policy
             .tenant_tables
@@ -73,12 +76,35 @@ impl<'a> SymbolicContext<'a> {
             .iter()
             .map(|table| (table.name.as_str(), table))
             .collect();
+        let session_gucs = session_gucs
+            .iter()
+            .map(|binding| (binding.name.as_str(), &binding.value))
+            .collect();
         Self {
             policy,
             allow_other_role,
             tenant_rules,
             table_schemas,
+            session_gucs,
         }
+    }
+
+    pub(crate) fn session_guc_value(&self, name: &str) -> Option<&'a SessionGucValue> {
+        self.session_gucs
+            .iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+            .map(|(_, value)| *value)
+    }
+
+    pub(crate) fn trusted_session_guc(&self, name: &str) -> bool {
+        self.policy
+            .trusted_session_gucs
+            .iter()
+            .any(|candidate| candidate.trim().eq_ignore_ascii_case(name.trim()))
+    }
+
+    pub(crate) fn session_guc_is_resolved(&self, name: &str) -> bool {
+        self.session_guc_value(name).is_some() || self.trusted_session_guc(name)
     }
 
     pub(crate) fn tenant_rule(&self, table: &str) -> Option<&'a TenantTableRule> {
@@ -198,7 +224,7 @@ impl Query {
 
     pub(crate) fn render_smt2(&self, title: &str, timeout_ms: u64) -> String {
         let mut out = String::new();
-        out.push_str("; authproof-smt check: ");
+        out.push_str("; authoof-smt check: ");
         out.push_str(title);
         out.push('\n');
         out.push_str(&self.render_setup(timeout_ms));
@@ -317,8 +343,29 @@ impl<'a> QueryBuilder<'a> {
                     symbol
                 }
             },
+            FieldRef::Guc(name) => match self.ctx.session_guc_value(name) {
+                Some(SessionGucValue::UserField(field)) => {
+                    self.field_expr(&FieldRef::UserField(field.clone()))
+                }
+                Some(SessionGucValue::RequestBodyField(field)) => {
+                    self.field_expr(&FieldRef::RequestBodyField(field.clone()))
+                }
+                Some(SessionGucValue::PathParam(name)) => {
+                    self.field_expr(&FieldRef::PathParam(name.clone()))
+                }
+                None if self.ctx.trusted_session_guc(name) => {
+                    self.field_expr(&FieldRef::UserField("org_id".to_owned()))
+                }
+                Some(SessionGucValue::Untrusted) | None => self.guc_symbol(name),
+            },
             FieldRef::Literal(value) => self.literal_expr(value),
         }
+    }
+
+    fn guc_symbol(&mut self, name: &str) -> String {
+        let symbol = format!("guc_{}", sanitize(&name.to_ascii_lowercase()));
+        self.declare_extra(&symbol, true);
+        symbol
     }
 
     pub(crate) fn finish(self) -> Query {

@@ -12,7 +12,7 @@ pub mod verdict;
 
 pub use model::{
     AuthGuard, DataAccess, EndpointIr, FieldRef, HttpMethod, LiteralValue, Predicate, QueryOp,
-    RlsPolicy, TableSchema, WorkspaceIr,
+    RlsPolicy, SessionGucBinding, SessionGucValue, TableSchema, WorkspaceIr,
 };
 pub use policy::{
     CustomGuardRule, InvariantRule, PolicyError, PolicySpec, PolicyValidationError, RoleHierarchy,

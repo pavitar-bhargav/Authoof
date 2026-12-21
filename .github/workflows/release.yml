@@ -72,9 +72,38 @@ jobs:
           path: authoof-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Z3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3 libz3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+
   github-release:
     name: Create GitHub Release
-    needs: [build-binaries]
+    needs: [build-binaries, test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -175,7 +204,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [build-wheels, build-sdist]
+    needs: [build-wheels, build-sdist, test]
     runs-on: ubuntu-latest
     environment:
       name: pypi

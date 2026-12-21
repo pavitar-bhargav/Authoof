@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use authproof_ir::{
     AuthGuard, EndpointIr, FieldRef, HttpMethod, LiteralValue, PolicySpec, Predicate, QueryOp,
-    TableSchema, WorkspaceIr,
+    SessionGucValue, TableSchema, WorkspaceIr,
 };
 use authproof_parse::parse_workspace;
 
@@ -239,6 +239,12 @@ fn safe_07_postgres_rls_enforced() {
     assert_eq!(endpoint.id, "GET /api/notes/{note_id}");
     assert_eq!(endpoint.guards, vec![AuthGuard::RequiresAuth]);
     assert_eq!(endpoint.accesses.len(), 1);
+    assert_eq!(endpoint.session_gucs.len(), 1);
+    assert_eq!(endpoint.session_gucs[0].name, "app.org_id");
+    assert_eq!(
+        endpoint.session_gucs[0].value,
+        SessionGucValue::UserField("org_id".to_owned())
+    );
 
     let access = &endpoint.accesses[0];
     assert_eq!(access.table, "notes");
@@ -264,7 +270,10 @@ fn safe_07_postgres_rls_enforced() {
     assert!(policy.is_permissive);
     assert_eq!(policy.span.file, PathBuf::from("schema.sql"));
     assert_eq!(policy.span.line, 16);
-    let expected = eq(resource("notes", "org_id"), user_field("org_id"));
+    let expected = eq(
+        resource("notes", "org_id"),
+        FieldRef::Guc("app.org_id".to_owned()),
+    );
     assert_eq!(policy.using_expr, Some(expected.clone()));
     assert_eq!(policy.with_check_expr, Some(expected));
     assert!(!table(&ir, "users").rls_enabled);

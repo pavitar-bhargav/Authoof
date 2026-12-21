@@ -6,6 +6,7 @@ use tree_sitter::Node;
 use super::analyzer::{Analyzer, Value};
 use super::ast;
 use super::env::{LocalEnv, ModelInsert, QueryResult, QuerySpec, SqlText, VarKind};
+use super::guc::{self, RawSqlClass};
 use super::predicate;
 use super::service;
 
@@ -93,9 +94,11 @@ impl<'a> Analyzer<'a, '_> {
             }
             "update" => return self.build_free_query(call, QueryOp::Update, env),
             "delete" => return self.build_free_query(call, QueryOp::Delete, env),
-            "and_" | "or_" | "not_" | "true" | "false" | "cast" | "func" => {
+            "and_" | "or_" | "not_" | "cast" => {
+                self.eval_arguments(call, env, depth);
                 return Value::Other;
             }
+            "true" | "false" | "func" => return Value::Other,
             _ => {}
         }
         if let Some(table) = self.ctx.model_table(name) {
@@ -121,6 +124,13 @@ impl<'a> Analyzer<'a, '_> {
             return self.eval_helper_call(call, helper, env, depth);
         }
         self.eval_arguments(call, env, depth);
+        if !is_safe_builtin(name) {
+            let note = self.note_at(
+                call,
+                &format!("unresolved call to `{name}` cannot be modeled soundly"),
+            );
+            self.push_note(note);
+        }
         Value::Other
     }
 
@@ -134,15 +144,27 @@ impl<'a> Analyzer<'a, '_> {
         let Some((object_node, attribute)) = ast::attribute_parts(function, self.ctx.source) else {
             return Value::Other;
         };
+        if is_namespace_object(object_node, self.ctx.source, &["func"]) {
+            self.eval_arguments(call, env, depth);
+            self.push_referenced_function(attribute);
+            return Value::Other;
+        }
         let object = self.eval_expr(object_node, env, depth);
         if let Some(session_service) = session_service(&object) {
             return self.eval_session_method(call, attribute, session_service, env, depth);
         }
         match object {
-            Value::Query(query) => self.eval_query_method(call, query, attribute, env),
+            Value::Query(query) => self.eval_query_method(call, query, attribute, env, depth),
             Value::Result(result) => self.eval_result_method(call, result, attribute, env, depth),
             Value::Instance(_) => {
                 self.eval_arguments(call, env, depth);
+                if !is_safe_method(attribute) {
+                    let note = self.note_at(
+                        call,
+                        &format!("unresolved method call `{attribute}` cannot be modeled soundly"),
+                    );
+                    self.push_note(note);
+                }
                 Value::Other
             }
             Value::Var(_) | Value::SqlText(_) | Value::Other => {
@@ -153,12 +175,26 @@ impl<'a> Analyzer<'a, '_> {
                     "text" => return Value::SqlText(text_call(call, self.ctx.source)),
                     _ => {}
                 }
+                if is_safe_method(attribute)
+                    || is_namespace_object(object_node, self.ctx.source, &["logger", "logging"])
+                {
+                    self.eval_arguments(call, env, depth);
+                    return Value::Other;
+                }
                 if is_session_method(attribute)
                     && receiver_is_session_like(object_node, self.ctx.source)
                 {
                     return self.eval_session_method(call, attribute, false, env, depth);
                 }
+                if receiver_is_session_like(object_node, self.ctx.source) {
+                    return self.eval_session_method(call, attribute, false, env, depth);
+                }
                 self.eval_arguments(call, env, depth);
+                let note = self.note_at(
+                    call,
+                    &format!("unresolved method call `{attribute}` cannot be modeled soundly"),
+                );
+                self.push_note(note);
                 Value::Other
             }
             Value::Session { uses_service_role } => {
@@ -176,7 +212,7 @@ impl<'a> Analyzer<'a, '_> {
         depth: usize,
     ) -> Value {
         match attribute {
-            "execute" | "exec_driver_sql" | "scalars" | "scalar" => {
+            "execute" | "exec" | "exec_driver_sql" | "scalars" | "scalar" => {
                 self.eval_execute(call, session_service, env, depth)
             }
             "query" => self.build_session_query(call, session_service),
@@ -190,11 +226,56 @@ impl<'a> Analyzer<'a, '_> {
             }
             "get" => self.eval_get(call, session_service, env),
             "commit" | "rollback" | "close" | "flush" | "refresh" | "merge" | "begin"
-            | "expire" | "expunge" | "expire_all" | "refresh_all" => Value::Other,
-            _ => {
+            | "expire" | "expunge" | "expire_all" | "refresh_all" => {
                 self.eval_arguments(call, env, depth);
                 Value::Other
             }
+            _ => {
+                self.eval_arguments(call, env, depth);
+                let note = self.note_at(
+                    call,
+                    &format!(
+                        "unresolved database session method `{attribute}` cannot be modeled soundly"
+                    ),
+                );
+                self.push_note(note);
+                Value::Other
+            }
+        }
+    }
+
+    fn apply_query_filters(
+        &mut self,
+        call: Node<'a>,
+        query: &mut QuerySpec,
+        attribute: &str,
+        env: &LocalEnv,
+        depth: usize,
+    ) {
+        self.eval_arguments(call, env, depth);
+        if attribute == "filter_by" {
+            for (name, value) in ast::keyword_args(call) {
+                let key = ast::text(name, self.ctx.source).to_string();
+                let column = FieldRef::ResourceField {
+                    table: query.table.clone(),
+                    column: key.clone(),
+                };
+                let lowered = match predicate::lower_field_ref(value, env, self.ctx) {
+                    Some(field) => Predicate::Eq(column, field),
+                    None => Predicate::Opaque(format!(
+                        "{}.{} = {}",
+                        query.table,
+                        key,
+                        ast::text(value, self.ctx.source).trim()
+                    )),
+                };
+                query.filters.push(lowered);
+            }
+            return;
+        }
+        for argument in ast::positional_args(call) {
+            let lowered = predicate::lower_predicate(argument, env, self.ctx);
+            query.filters.push(lowered);
         }
     }
 
@@ -204,55 +285,90 @@ impl<'a> Analyzer<'a, '_> {
         mut query: QuerySpec,
         attribute: &str,
         env: &LocalEnv,
+        depth: usize,
     ) -> Value {
+        if matches!(attribute, "where" | "filter" | "filter_by") {
+            self.apply_query_filters(call, &mut query, attribute, env, depth);
+            return Value::Query(query);
+        }
         match attribute {
-            "where" | "filter" => {
-                for argument in ast::positional_args(call) {
-                    let lowered = predicate::lower_predicate(argument, env, self.ctx);
-                    query.filters.push(lowered);
-                }
-                Value::Query(query)
-            }
-            "filter_by" => {
-                for (name, value) in ast::keyword_args(call) {
-                    let key = ast::text(name, self.ctx.source).to_string();
-                    let column = FieldRef::ResourceField {
-                        table: query.table.clone(),
-                        column: key.clone(),
-                    };
-                    let lowered = match predicate::lower_field_ref(value, env, self.ctx) {
-                        Some(field) => Predicate::Eq(column, field),
-                        None => Predicate::Opaque(format!(
-                            "{}.{} = {}",
-                            query.table,
-                            key,
-                            ast::text(value, self.ctx.source).trim()
-                        )),
-                    };
-                    query.filters.push(lowered);
-                }
-                Value::Query(query)
-            }
             "update" => {
+                self.eval_arguments(call, env, depth);
                 let mut terminal = query;
                 terminal.op = QueryOp::Update;
                 self.emit_terminal_query(terminal, call)
             }
             "delete" => {
+                self.eval_arguments(call, env, depth);
                 let mut terminal = query;
                 terminal.op = QueryOp::Delete;
                 self.emit_terminal_query(terminal, call)
             }
             "all" | "first" | "one" | "one_or_none" | "scalar" | "scalar_one"
             | "scalar_one_or_none" | "scalars" | "count" | "exists" => {
+                self.eval_arguments(call, env, depth);
                 self.emit_terminal_query(query, call)
             }
-            "values" | "order_by" | "limit" | "offset" | "join" | "outerjoin" | "options"
-            | "group_by" | "having" | "distinct" | "with_for_update" | "select_from"
-            | "returning" | "execution_options" | "subquery" | "alias" | "scalar_subquery"
-            | "correlate" | "populate_existing" | "yield_per" | "with_entities" | "only"
-            | "with_labels" | "unique" => Value::Query(query),
+            "join" | "outerjoin" => {
+                self.eval_arguments(call, env, depth);
+                let mut tables = Vec::new();
+                for argument in call_arguments(call) {
+                    collect_model_tables(argument, self.ctx, &mut tables);
+                }
+                for table in tables {
+                    if table != query.table && !query.extra_tables.contains(&table) {
+                        query.extra_tables.push(table);
+                    }
+                }
+                let note = self.note_at(
+                    call,
+                    &format!("query join method `{attribute}` cannot be modeled soundly"),
+                );
+                self.push_note(note);
+                Value::Query(query)
+            }
+            "with_entities" | "select_from" => {
+                self.eval_arguments(call, env, depth);
+                let mut tables = Vec::new();
+                for argument in call_arguments(call) {
+                    collect_model_tables(argument, self.ctx, &mut tables);
+                }
+                for table in tables {
+                    if table != query.table && !query.extra_tables.contains(&table) {
+                        query.extra_tables.push(table.clone());
+                        let note = self.note_at(
+                            call,
+                            &format!(
+                                "query method `{attribute}` selects table `{table}` and cannot be modeled soundly"
+                            ),
+                        );
+                        self.push_note(note);
+                    }
+                }
+                if attribute == "select_from" && query.extra_tables.is_empty() {
+                    let note =
+                        self.note_at(call, "query method `select_from` cannot be modeled soundly");
+                    self.push_note(note);
+                }
+                Value::Query(query)
+            }
+            "subquery" | "alias" | "scalar_subquery" => {
+                self.eval_arguments(call, env, depth);
+                let note = self.note_at(
+                    call,
+                    &format!("query shaping method `{attribute}` cannot be modeled soundly"),
+                );
+                self.push_note(note);
+                Value::Query(query)
+            }
+            "values" | "order_by" | "limit" | "offset" | "options" | "group_by" | "having"
+            | "distinct" | "with_for_update" | "returning" | "execution_options" | "correlate"
+            | "populate_existing" | "yield_per" | "only" | "with_labels" | "unique" => {
+                self.eval_arguments(call, env, depth);
+                Value::Query(query)
+            }
             _ => {
+                self.eval_arguments(call, env, depth);
                 let note = self.note_at(
                     call,
                     &format!("unrecognized query method `{attribute}` cannot be modeled soundly"),
@@ -293,9 +409,15 @@ impl<'a> Analyzer<'a, '_> {
                 | "scalar_one"
                 | "scalar_one_or_none"
         ) {
+            self.eval_arguments(call, env, depth);
             Value::Result(result)
         } else {
             self.eval_arguments(call, env, depth);
+            let note = self.note_at(
+                call,
+                &format!("unresolved result method `{attribute}` cannot be modeled soundly"),
+            );
+            self.push_note(note);
             Value::Result(result)
         }
     }
@@ -322,6 +444,7 @@ impl<'a> Analyzer<'a, '_> {
                 op,
                 filters: Vec::new(),
                 uses_service_role: false,
+                extra_tables: Vec::new(),
                 dynamic: false,
                 dynamic_note: None,
             })
@@ -332,6 +455,7 @@ impl<'a> Analyzer<'a, '_> {
                 op,
                 filters: Vec::new(),
                 uses_service_role: false,
+                extra_tables: Vec::new(),
                 dynamic: true,
                 dynamic_note: Some(note),
             })
@@ -351,6 +475,7 @@ impl<'a> Analyzer<'a, '_> {
                 op: QueryOp::Select,
                 filters: Vec::new(),
                 uses_service_role: session_service,
+                extra_tables: Vec::new(),
                 dynamic: false,
                 dynamic_note: None,
             })
@@ -361,6 +486,7 @@ impl<'a> Analyzer<'a, '_> {
                 op: QueryOp::Select,
                 filters: Vec::new(),
                 uses_service_role: session_service,
+                extra_tables: Vec::new(),
                 dynamic: true,
                 dynamic_note: Some(note),
             })
@@ -397,10 +523,18 @@ impl<'a> Analyzer<'a, '_> {
         env: &LocalEnv,
         depth: usize,
     ) -> Value {
-        let argument = ast::positional_args(call)
-            .into_iter()
-            .next()
+        let positional = ast::positional_args(call);
+        let argument = positional
+            .first()
+            .copied()
             .or_else(|| ast::keyword_value(call, "statement", self.ctx.source));
+        let parameters = positional.get(1).copied().or_else(|| {
+            ast::keyword_value(call, "params", self.ctx.source)
+                .or_else(|| ast::keyword_value(call, "parameters", self.ctx.source))
+        });
+        if let Some(parameters) = parameters {
+            self.eval_expr(parameters, env, depth);
+        }
         let Some(argument) = argument else {
             let message = "database execute call without a statement cannot be modeled";
             let note = self.note_at(call, message);
@@ -428,12 +562,12 @@ impl<'a> Analyzer<'a, '_> {
                 Value::Result(result)
             }
             Value::SqlText(text) => {
-                self.handle_raw_sql(&text, call, argument, session_service);
+                self.handle_raw_sql(&text, call, argument, session_service, parameters, env);
                 Value::Other
             }
             _ => {
                 if let Some(text) = raw_sql_literal(argument, self.ctx.source) {
-                    self.handle_raw_sql(&text, call, argument, session_service);
+                    self.handle_raw_sql(&text, call, argument, session_service, parameters, env);
                 } else {
                     let note = self.note_at(
                         argument,
@@ -460,18 +594,34 @@ impl<'a> Analyzer<'a, '_> {
         call: Node<'a>,
         argument: Node<'a>,
         session_service: bool,
+        parameters: Option<Node<'a>>,
+        env: &LocalEnv,
     ) {
-        if !text.dynamic && is_session_config_sql(&text.sql) {
-            return;
+        for name in guc::sql_function_references(&text.sql) {
+            self.push_referenced_function(&name);
         }
         let (table, op) = infer_sql_access(&text.sql);
         if text.dynamic {
             let note = self.note_at(argument, "dynamic raw SQL cannot be modeled statically");
             self.push_note(note);
-        } else {
-            let note = self.note_at(argument, "raw SQL statement cannot be modeled statically");
-            self.push_note(note);
+            self.emit_access(table, op, Vec::new(), session_service, true, call);
+            return;
         }
+        match guc::classify_raw_sql(&text.sql, parameters, env, self.ctx) {
+            RawSqlClass::Config(binding) => {
+                self.push_session_guc(binding);
+                return;
+            }
+            RawSqlClass::Unsafe(reason) => {
+                let note = self.note_at(argument, &reason);
+                self.push_note(note);
+                self.emit_access(table, op, Vec::new(), session_service, true, call);
+                return;
+            }
+            RawSqlClass::Other => {}
+        }
+        let note = self.note_at(argument, "raw SQL statement cannot be modeled statically");
+        self.push_note(note);
         self.emit_access(table, op, Vec::new(), session_service, true, call);
     }
 
@@ -614,8 +764,202 @@ fn session_service(value: &Value) -> Option<bool> {
 fn is_session_method(attribute: &str) -> bool {
     matches!(
         attribute,
-        "execute" | "exec_driver_sql" | "query" | "add" | "delete" | "get" | "scalars" | "scalar"
+        "execute"
+            | "exec"
+            | "exec_driver_sql"
+            | "query"
+            | "add"
+            | "delete"
+            | "get"
+            | "scalars"
+            | "scalar"
     )
+}
+
+fn is_namespace_object(node: Node<'_>, source: &str, names: &[&str]) -> bool {
+    let node = ast::unwrap_parentheses(node);
+    let name = match node.kind() {
+        "identifier" => ast::text(node, source),
+        "attribute" => node
+            .child_by_field_name("attribute")
+            .map_or("", |attribute| ast::text(attribute, source)),
+        _ => "",
+    };
+    names.contains(&name)
+}
+
+fn is_safe_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "HTTPException"
+            | "ValueError"
+            | "TypeError"
+            | "KeyError"
+            | "RuntimeError"
+            | "PermissionError"
+            | "LookupError"
+            | "IndexError"
+            | "AttributeError"
+            | "Exception"
+            | "len"
+            | "str"
+            | "int"
+            | "float"
+            | "bool"
+            | "bytes"
+            | "dict"
+            | "list"
+            | "set"
+            | "frozenset"
+            | "tuple"
+            | "print"
+            | "isinstance"
+            | "issubclass"
+            | "range"
+            | "enumerate"
+            | "zip"
+            | "map"
+            | "filter"
+            | "min"
+            | "max"
+            | "sum"
+            | "any"
+            | "all"
+            | "sorted"
+            | "reversed"
+            | "repr"
+            | "format"
+            | "abs"
+            | "round"
+            | "hash"
+            | "iter"
+            | "next"
+    )
+}
+
+fn is_safe_method(name: &str) -> bool {
+    matches!(
+        name,
+        "get"
+            | "all"
+            | "first"
+            | "one"
+            | "one_or_none"
+            | "scalar"
+            | "scalar_one"
+            | "scalar_one_or_none"
+            | "unique"
+            | "mappings"
+            | "fetchall"
+            | "fetchone"
+            | "fetchmany"
+            | "removeprefix"
+            | "removesuffix"
+            | "lower"
+            | "upper"
+            | "strip"
+            | "lstrip"
+            | "rstrip"
+            | "split"
+            | "rsplit"
+            | "splitlines"
+            | "join"
+            | "startswith"
+            | "endswith"
+            | "replace"
+            | "format"
+            | "encode"
+            | "decode"
+            | "items"
+            | "keys"
+            | "values"
+            | "append"
+            | "extend"
+            | "insert"
+            | "pop"
+            | "remove"
+            | "clear"
+            | "copy"
+            | "update"
+            | "setdefault"
+            | "add"
+            | "discard"
+            | "union"
+            | "intersection"
+            | "difference"
+            | "issubset"
+            | "issuperset"
+            | "index"
+            | "count"
+            | "find"
+            | "rfind"
+            | "isdigit"
+            | "isalpha"
+            | "isalnum"
+            | "title"
+            | "capitalize"
+            | "zfill"
+            | "partition"
+            | "rpartition"
+            | "ljust"
+            | "rjust"
+            | "center"
+            | "sort"
+            | "reverse"
+            | "debug"
+            | "info"
+            | "warning"
+            | "warn"
+            | "error"
+            | "exception"
+            | "critical"
+            | "log"
+            | "model_dump"
+            | "model_copy"
+            | "dict"
+            | "json"
+    )
+}
+
+fn call_arguments(call: Node<'_>) -> Vec<Node<'_>> {
+    let mut arguments = ast::positional_args(call);
+    arguments.extend(ast::keyword_args(call).into_iter().map(|(_, value)| value));
+    arguments
+}
+
+fn collect_model_tables(
+    node: Node<'_>,
+    ctx: &super::context::ModuleCtx<'_>,
+    tables: &mut Vec<String>,
+) {
+    let node = ast::unwrap_parentheses(node);
+    match node.kind() {
+        "identifier" => {
+            if let Some(table) = ctx.model_table(ast::text(node, ctx.source)) {
+                let table = table.to_string();
+                if !tables.contains(&table) {
+                    tables.push(table);
+                }
+            }
+        }
+        "attribute" => {
+            if let Some((object, _)) = ast::attribute_parts(node, ctx.source) {
+                collect_model_tables(object, ctx, tables);
+            }
+        }
+        "call" => {
+            for argument in call_arguments(node) {
+                collect_model_tables(argument, ctx, tables);
+            }
+        }
+        _ => {
+            let mut cursor = node.walk();
+            let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
+            for child in children {
+                collect_model_tables(child, ctx, tables);
+            }
+        }
+    }
 }
 
 fn receiver_is_session_like(node: Node<'_>, source: &str) -> bool {
@@ -681,15 +1025,6 @@ fn raw_sql_literal(node: Node<'_>, source: &str) -> Option<SqlText> {
             dynamic: true,
         })
     }
-}
-
-fn is_session_config_sql(sql: &str) -> bool {
-    let compact: String = sql
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase();
-    compact.starts_with("set") || (!compact.contains("from") && compact.contains("set_config("))
 }
 
 fn infer_sql_access(sql: &str) -> (String, QueryOp) {

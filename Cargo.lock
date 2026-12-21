@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "authproof-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "authproof-ir",
  "authproof-parse",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "authproof-ir"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "authproof-parse"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "authproof-ir",
  "rayon",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "authproof-smt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "authproof-ir",
  "hex",

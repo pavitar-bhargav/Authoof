@@ -174,6 +174,8 @@ fn data_access_and_endpoint_roundtrip() {
         accesses: vec![access],
         span: span("app.py", 27),
         unmodeled_notes: vec!["raw SQL string is assembled at runtime".to_owned()],
+        session_gucs: Vec::new(),
+        referenced_functions: Vec::new(),
     };
     assert_json_roundtrip(&endpoint);
 }

@@ -39,6 +39,10 @@ pub struct PolicySpec {
     /// Explicit mappings from application dependency names to modeled guards.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_guards: Vec<CustomGuardRule>,
+    /// Session GUC names trusted to hold the authenticated user's tenant id
+    /// when set outside the handler (for example by connection middleware).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_session_gucs: Vec<String>,
 }
 
 /// A dependency function name mapped to the guard it enforces.

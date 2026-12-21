@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use authproof_ir::{
-    AuthGuard, CustomGuardRule, DataAccess, EndpointIr, FieldRef, HttpMethod, PolicySpec,
-    Predicate, QueryOp, RlsPolicy, RouteRule, SourceSpan, TableSchema, TenantTableRule,
+    AuthGuard, CustomGuardRule, DataAccess, EndpointIr, FieldRef, HttpMethod, InvariantRule,
+    PolicySpec, Predicate, QueryOp, RlsPolicy, RouteRule, SourceSpan, TableSchema, TenantTableRule,
     VerificationOutcome, WorkspaceIr,
 };
 use authproof_smt::verify_endpoint;
@@ -253,6 +253,136 @@ fn admin_role_is_exempt_from_tenant_isolation() {
     );
 }
 
+#[test]
+fn custom_invariant_false_is_a_violation() {
+    let mut policy = policy(false);
+    policy.custom_invariants = vec![InvariantRule {
+        id: "always_false".to_owned(),
+        description: "must fail".to_owned(),
+        expression: "false".to_owned(),
+    }];
+    let access = access(
+        vec![eq(
+            resource("org_id"),
+            FieldRef::UserField("org_id".to_owned()),
+        )],
+        false,
+        false,
+    );
+    let endpoint = endpoint(vec![AuthGuard::RequiresAuth], vec![access]);
+    let outcome = verify_with_policy(&endpoint, &policy, Some(schema(false, Vec::new())));
+    assert_violation(outcome, "always_false");
+}
+
+#[test]
+fn custom_invariant_true_is_satisfied() {
+    let mut policy = policy(false);
+    policy.custom_invariants = vec![InvariantRule {
+        id: "always_true".to_owned(),
+        description: "must pass".to_owned(),
+        expression: "true".to_owned(),
+    }];
+    let access = access(
+        vec![eq(
+            resource("org_id"),
+            FieldRef::UserField("org_id".to_owned()),
+        )],
+        false,
+        false,
+    );
+    let endpoint = endpoint(vec![AuthGuard::RequiresAuth], vec![access]);
+    let outcome = verify_with_policy(&endpoint, &policy, Some(schema(false, Vec::new())));
+    assert!(matches!(outcome, VerificationOutcome::ProvenSafe));
+}
+
+#[test]
+fn unsupported_custom_invariant_is_unmodeled() {
+    let mut policy = policy(false);
+    policy.custom_invariants = vec![InvariantRule {
+        id: "unsupported".to_owned(),
+        description: "outside literal subset".to_owned(),
+        expression: "user_org_id == resource_org_id".to_owned(),
+    }];
+    let access = access(
+        vec![eq(
+            resource("org_id"),
+            FieldRef::UserField("org_id".to_owned()),
+        )],
+        false,
+        false,
+    );
+    let endpoint = endpoint(vec![AuthGuard::RequiresAuth], vec![access]);
+    let outcome = verify_with_policy(&endpoint, &policy, Some(schema(false, Vec::new())));
+    assert_unmodeled(
+        outcome,
+        &["custom_invariant 'unsupported' expression is not yet supported by the SMT compiler"],
+    );
+}
+
+#[test]
+fn security_definer_function_reference_is_unmodeled() {
+    let access = access(
+        vec![eq(
+            resource("org_id"),
+            FieldRef::UserField("org_id".to_owned()),
+        )],
+        false,
+        false,
+    );
+    let mut endpoint = endpoint(vec![AuthGuard::RequiresAuth], vec![access]);
+    endpoint.referenced_functions = vec!["public.bypass_tenant".to_owned()];
+    let workspace = WorkspaceIr {
+        endpoints: vec![endpoint.clone()],
+        tables: vec![schema(false, Vec::new())],
+        security_definer_functions: vec!["bypass_tenant".to_owned()],
+    };
+    let outcome = verify_endpoint(&endpoint, &workspace, &policy(false)).unwrap();
+    assert_unmodeled(
+        outcome,
+        &["references SECURITY DEFINER function 'public.bypass_tenant' which may bypass RLS"],
+    );
+}
+
+#[test]
+fn unbound_rls_guc_is_unmodeled_unless_trusted() {
+    let rls = RlsPolicy {
+        name: "tenant".to_owned(),
+        table: TABLE.to_owned(),
+        command: QueryOp::All,
+        using_expr: Some(eq(
+            resource("org_id"),
+            FieldRef::Guc("app.tenant_id".to_owned()),
+        )),
+        with_check_expr: None,
+        is_permissive: true,
+        span: span(),
+    };
+    let access = access(
+        vec![eq(
+            resource("org_id"),
+            FieldRef::UserField("org_id".to_owned()),
+        )],
+        false,
+        false,
+    );
+    let endpoint = endpoint(vec![AuthGuard::RequiresAuth], vec![access]);
+    let table = Some(schema(true, vec![rls]));
+    let baseline = policy(false);
+    let outcome = verify_with_policy(&endpoint, &baseline, table.clone());
+    assert_unmodeled(
+        outcome,
+        &["RLS policy on `invoices` references session GUC `app.tenant_id` that is not bound"],
+    );
+
+    let mut trusted = baseline;
+    trusted.trusted_session_gucs = vec!["app.tenant_id".to_owned()];
+    let outcome = verify_with_policy(&endpoint, &trusted, table);
+    assert!(
+        matches!(outcome, VerificationOutcome::ProvenSafe),
+        "trusted_session_gucs should resolve the policy, got {outcome:?}"
+    );
+}
+
 fn verify(
     endpoint: &EndpointIr,
     require_rls: bool,
@@ -317,6 +447,7 @@ fn policy(require_rls: bool) -> PolicySpec {
         }],
         custom_invariants: Vec::new(),
         custom_guards: Vec::new(),
+        trusted_session_gucs: Vec::new(),
     }
 }
 
@@ -330,6 +461,8 @@ fn endpoint(guards: Vec<AuthGuard>, accesses: Vec<DataAccess>) -> EndpointIr {
         accesses,
         span: span(),
         unmodeled_notes: Vec::new(),
+        session_gucs: Vec::new(),
+        referenced_functions: Vec::new(),
     }
 }
 

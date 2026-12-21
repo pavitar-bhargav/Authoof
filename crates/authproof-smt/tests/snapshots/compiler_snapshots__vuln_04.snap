@@ -3,7 +3,7 @@ source: crates/authproof-smt/tests/compiler_snapshots.rs
 expression: render(&scripts)
 ---
 === POST /api/invoices [authentication] rule #0 ===
-; authproof-smt check: POST /api/invoices [authentication] rule #0
+; authoof-smt check: POST /api/invoices [authentication] rule #0
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)
@@ -32,7 +32,7 @@ expression: render(&scripts)
 (pop 1)
 
 === POST /api/invoices [role-enforcement] rule #0 ===
-; authproof-smt check: POST /api/invoices [role-enforcement] rule #0
+; authoof-smt check: POST /api/invoices [role-enforcement] rule #0
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)
@@ -61,7 +61,7 @@ expression: render(&scripts)
 (pop 1)
 
 === POST /api/invoices [tenant-isolation] access #0 invoices ===
-; authproof-smt check: POST /api/invoices [tenant-isolation] access #0 invoices
+; authoof-smt check: POST /api/invoices [tenant-isolation] access #0 invoices
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)
@@ -97,7 +97,7 @@ expression: render(&scripts)
 (pop 1)
 
 === POST /api/invoices [vacuity] access #0 invoices (Insert) ===
-; authproof-smt check: POST /api/invoices [vacuity] access #0 invoices (Insert)
+; authoof-smt check: POST /api/invoices [vacuity] access #0 invoices (Insert)
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)

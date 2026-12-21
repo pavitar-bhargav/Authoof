@@ -58,10 +58,10 @@ pub fn metadata(rule_id: &str) -> RuleMetadata {
         "unmodeled" => RuleMetadata {
             name: "UnmodeledConstruct",
             short_description: "Endpoint could not be modeled soundly",
-            full_description: "authproof refuses to claim an endpoint is safe when its authorization or data access cannot be modeled without assumptions.",
+            full_description: "authoof refuses to claim an endpoint is safe when its authorization or data access cannot be modeled without assumptions.",
         },
         _ => RuleMetadata {
-            name: "AuthproofRule",
+            name: "AuthoofRule",
             short_description: "Authorization or tenant-isolation invariant violated",
             full_description: "The endpoint does not satisfy a policy invariant enforced by authoof.",
         },

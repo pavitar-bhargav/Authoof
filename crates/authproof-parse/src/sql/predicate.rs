@@ -111,11 +111,11 @@ fn function_field_ref(function: &Function) -> Option<FieldRef> {
     if name.eq_ignore_ascii_case("current_setting") {
         let setting = function_args(function).into_iter().next()?;
         let setting = literal_string(setting)?;
-        let field = setting.rsplit('.').next().unwrap_or(&setting);
-        if field.is_empty() {
+        let setting = setting.trim().to_ascii_lowercase();
+        if setting.is_empty() {
             return None;
         }
-        return Some(FieldRef::UserField(field.to_string()));
+        return Some(FieldRef::Guc(setting));
     }
     None
 }

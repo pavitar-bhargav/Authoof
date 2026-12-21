@@ -1,8 +1,8 @@
 //! Statement walker, handler parameter binding, and one-hop helper resolution.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use authproof_ir::{AuthGuard, DataAccess, Predicate, QueryOp};
+use authproof_ir::{AuthGuard, DataAccess, Predicate, QueryOp, SessionGucBinding, SessionGucValue};
 use tree_sitter::Node;
 
 use super::ast;
@@ -17,6 +17,8 @@ use super::service;
 pub(crate) struct HandlerAnalysis {
     pub accesses: Vec<DataAccess>,
     pub notes: Vec<String>,
+    pub session_gucs: Vec<SessionGucBinding>,
+    pub referenced_functions: Vec<String>,
 }
 
 /// A value produced while evaluating one Python expression.
@@ -53,8 +55,11 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             let mut analyzer = Analyzer::new(ctx, &mut state);
             if let Some(body) = function.child_by_field_name("body") {
                 analyzer.walk_body(body, env, 0);
+                collect_function_references(body, ctx.source, &mut analyzer);
             }
         }
+        state.referenced_functions.sort();
+        state.referenced_functions.dedup();
         state
     }
 
@@ -74,6 +79,35 @@ impl<'a, 'b> Analyzer<'a, 'b> {
 
     pub(super) fn dynamic_builder_note(&self, node: Node<'_>) -> String {
         self.note_at(node, "dynamic query builder cannot be modeled statically")
+    }
+
+    pub(super) fn push_session_guc(&mut self, binding: SessionGucBinding) {
+        if let Some(existing) = self
+            .state
+            .session_gucs
+            .iter_mut()
+            .find(|entry| entry.name == binding.name)
+        {
+            if existing.value != binding.value {
+                existing.value = SessionGucValue::Untrusted;
+            }
+            return;
+        }
+        self.state.session_gucs.push(binding);
+    }
+
+    pub(super) fn push_referenced_function(&mut self, name: &str) {
+        let short = name
+            .trim()
+            .trim_matches('"')
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        if !short.is_empty() && !self.state.referenced_functions.contains(&short) {
+            self.state.referenced_functions.push(short);
+        }
     }
 
     pub(super) fn emit_access(
@@ -104,6 +138,8 @@ impl<'a, 'b> Analyzer<'a, 'b> {
                 .unwrap_or_else(|| self.dynamic_builder_note(node));
             self.push_note(message);
         }
+        let primary_table = query.table.clone();
+        let extra_tables = query.extra_tables.clone();
         self.emit_access(
             query.table,
             query.op,
@@ -112,6 +148,19 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             query.dynamic,
             node,
         );
+        for table in extra_tables {
+            if table == primary_table {
+                continue;
+            }
+            self.emit_access(
+                table,
+                query.op,
+                Vec::new(),
+                uses_service_role,
+                query.dynamic,
+                node,
+            );
+        }
     }
 
     fn walk_body(
@@ -187,17 +236,130 @@ impl<'a, 'b> Analyzer<'a, 'b> {
         if let Some(condition) = node.child_by_field_name("condition") {
             self.eval_expr(condition, env, depth);
         }
-        let mut returned = node
-            .child_by_field_name("consequence")
-            .and_then(|consequence| self.walk_statement(consequence, env, depth));
+        let base = env.clone();
+        let mut branches = Vec::new();
+        let mut returned = None;
+        if let Some(consequence) = node.child_by_field_name("consequence") {
+            let mut branch = base.clone();
+            let value = self.walk_statement(consequence, &mut branch, depth);
+            if returned.is_none() && value.is_some() {
+                returned = value;
+            }
+            branches.push(branch);
+        }
+        let mut has_else = false;
         for alternative in Self::children_of(node, &["elif_clause", "else_clause"]) {
-            if let Some(value) = self.walk_statement(alternative, env, depth) {
-                if returned.is_none() {
-                    returned = Some(value);
+            if alternative.kind() == "else_clause" {
+                has_else = true;
+            }
+            let mut branch = base.clone();
+            if alternative.kind() == "elif_clause" {
+                if let Some(condition) = alternative.child_by_field_name("condition") {
+                    self.eval_expr(condition, &branch, depth);
                 }
             }
+            let value = self.walk_statement(alternative, &mut branch, depth);
+            if returned.is_none() && value.is_some() {
+                returned = value;
+            }
+            branches.push(branch);
         }
+        if !has_else {
+            branches.push(base.clone());
+        }
+        self.merge_branches(node, env, &branches);
         returned
+    }
+
+    fn merge_branches(&mut self, node: Node<'a>, env: &mut LocalEnv, branches: &[LocalEnv]) {
+        if branches.is_empty() {
+            return;
+        }
+        merge_map(&mut env.vars, branches, |branch| &branch.vars, |_| {});
+        merge_map(
+            &mut env.instances,
+            branches,
+            |branch| &branch.instances,
+            |_| {},
+        );
+        merge_map(&mut env.results, branches, |branch| &branch.results, |_| {});
+        merge_map(&mut env.texts, branches, |branch| &branch.texts, |_| {});
+        self.merge_queries(node, env, branches);
+    }
+
+    fn merge_queries(&mut self, node: Node<'a>, env: &mut LocalEnv, branches: &[LocalEnv]) {
+        let names: BTreeSet<&str> = branches
+            .iter()
+            .flat_map(|branch| branch.queries.keys().map(String::as_str))
+            .collect();
+        let mut merged = HashMap::new();
+        for name in names {
+            let values: Vec<Option<&QuerySpec>> = branches
+                .iter()
+                .map(|branch| branch.queries.get(name))
+                .collect();
+            if let Some(first) = values.first().and_then(|value| *value) {
+                if values.iter().all(|value| *value == Some(first)) {
+                    merged.insert(name.to_string(), first.clone());
+                    continue;
+                }
+            }
+            let diagnostic = self.note_at(
+                node,
+                &format!(
+                    "query variable `{name}` is assigned differently across branches and cannot be modeled soundly"
+                ),
+            );
+            self.push_note(diagnostic);
+            let Some(specs) = values.iter().copied().collect::<Option<Vec<&QuerySpec>>>() else {
+                continue;
+            };
+            let Some(first) = specs.first().copied() else {
+                continue;
+            };
+            if specs
+                .iter()
+                .any(|spec| spec.table != first.table || spec.op != first.op)
+            {
+                continue;
+            }
+            let minimum = specs.iter().map(|spec| spec.filters.len()).min();
+            let weakest: Vec<&QuerySpec> = specs
+                .iter()
+                .copied()
+                .filter(|spec| Some(spec.filters.len()) == minimum)
+                .collect();
+            let filters = weakest
+                .first()
+                .map(|spec| spec.filters.clone())
+                .unwrap_or_default();
+            if weakest.iter().any(|spec| spec.filters != filters) {
+                continue;
+            }
+            let dynamic = specs.iter().any(|spec| spec.dynamic);
+            let dynamic_note = specs.iter().find_map(|spec| spec.dynamic_note.clone());
+            let mut extra_tables = Vec::new();
+            for spec in &specs {
+                for table in &spec.extra_tables {
+                    if !extra_tables.contains(table) {
+                        extra_tables.push(table.clone());
+                    }
+                }
+            }
+            merged.insert(
+                name.to_string(),
+                QuerySpec {
+                    table: first.table.clone(),
+                    op: first.op,
+                    filters,
+                    uses_service_role: specs.iter().any(|spec| spec.uses_service_role),
+                    extra_tables,
+                    dynamic,
+                    dynamic_note,
+                },
+            );
+        }
+        env.queries = merged;
     }
 
     fn walk_clause(&mut self, node: Node<'a>, env: &mut LocalEnv, depth: usize) -> Option<Value> {
@@ -358,6 +520,55 @@ impl<'a, 'b> Analyzer<'a, 'b> {
         self.walk_body(body, &mut helper_env, depth + 1)
             .unwrap_or(Value::Other)
     }
+}
+
+fn merge_map<T: Clone + PartialEq>(
+    target: &mut HashMap<String, T>,
+    branches: &[LocalEnv],
+    select: impl Fn(&LocalEnv) -> &HashMap<String, T>,
+    mut on_divergence: impl FnMut(&str),
+) {
+    let names: BTreeSet<&str> = branches
+        .iter()
+        .flat_map(|branch| select(branch).keys().map(String::as_str))
+        .collect();
+    let mut merged = HashMap::new();
+    for name in names {
+        let values: Vec<Option<&T>> = branches
+            .iter()
+            .map(|branch| select(branch).get(name))
+            .collect();
+        let first = values.first().and_then(|value| *value);
+        if let Some(first) = first {
+            if values.iter().all(|value| *value == Some(first)) {
+                merged.insert(name.to_string(), first.clone());
+                continue;
+            }
+        }
+        on_divergence(name);
+    }
+    *target = merged;
+}
+
+fn collect_function_references(body: Node<'_>, source: &str, analyzer: &mut Analyzer<'_, '_>) {
+    ast::walk_tree(body, &mut |node| {
+        if node.kind() != "call" {
+            return;
+        }
+        let Some(function) = ast::call_function(node) else {
+            return;
+        };
+        if function.kind() != "attribute" {
+            return;
+        }
+        let Some((object, attribute)) = ast::attribute_parts(function, source) else {
+            return;
+        };
+        let object = ast::unwrap_parentheses(object);
+        if object.kind() == "identifier" && ast::text(object, source) == "func" {
+            analyzer.push_referenced_function(attribute);
+        }
+    });
 }
 
 fn bind_value(env: &mut LocalEnv, name: &str, value: Value) {

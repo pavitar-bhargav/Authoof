@@ -6,6 +6,7 @@ mod context;
 mod env;
 mod expr;
 mod guards;
+mod guc;
 mod params;
 mod predicate;
 mod routes;

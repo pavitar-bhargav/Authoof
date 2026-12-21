@@ -22,7 +22,7 @@ use thiserror::Error;
 pub const CACHE_FILE_NAME: &str = ".authoof-cache.json";
 
 const CACHE_FORMAT_VERSION: u32 = 1;
-const KEY_DOMAIN: &[u8] = b"authproof-ir-cache-v1\0";
+const KEY_DOMAIN: &[u8] = b"authoof-ir-cache-v2\0";
 
 /// Failures reading, writing, or constructing the IR cache.
 #[derive(Debug, Error)]
@@ -82,24 +82,47 @@ pub fn endpoint_cache_key(
     canonical.push('\n');
     canonicalize(&to_value(&schemas)?, &mut canonical);
     canonical.push('\n');
+    canonicalize(
+        &to_value(&workspace.security_definer_functions)?,
+        &mut canonical,
+    );
+    canonical.push('\n');
     canonicalize(&to_value(policy)?, &mut canonical);
 
+    Ok(hash_cache_key(
+        KEY_DOMAIN,
+        env!("CARGO_PKG_VERSION"),
+        &canonical,
+    ))
+}
+
+fn hash_cache_key(domain: &[u8], version: &str, canonical: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(KEY_DOMAIN);
+    hasher.update(domain);
+    hasher.update(version.as_bytes());
+    hasher.update(b"\0");
     hasher.update(canonical.as_bytes());
-    Ok(hasher.finalize().into())
+    hasher.finalize().into()
 }
 
 /// Whether `outcome` is deterministic enough to cache across runs.
 ///
-/// Solver timeouts depend on machine load and the configured timeout, so they
-/// must always be re-evaluated instead of pinning a transient result.
+/// Solver timeouts, worker failures, protocol errors, and solver `unknown`
+/// results depend on machine load or transient solver state, so they must
+/// always be re-evaluated instead of pinning a transient result.
 #[must_use]
 pub fn is_cacheable(outcome: &VerificationOutcome) -> bool {
-    !matches!(
-        outcome,
-        VerificationOutcome::Unmodeled { reason } if reason == "solver timeout"
-    )
+    let VerificationOutcome::Unmodeled { reason } = outcome else {
+        return true;
+    };
+    let lower = reason.to_ascii_lowercase();
+    !(lower.contains("returned unknown:")
+        || lower.contains("solver worker")
+        || lower.contains("protocol")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("out of memory")
+        || lower.contains("memout"))
 }
 
 /// Thread-safe in-memory map of cache keys to endpoint verdicts.
@@ -333,6 +356,8 @@ mod tests {
                 byte_end: 10,
             },
             unmodeled_notes: Vec::new(),
+            session_gucs: Vec::new(),
+            referenced_functions: Vec::new(),
         }
     }
 
@@ -416,6 +441,69 @@ mod tests {
 
         loaded.save_file(&path).unwrap();
         assert_eq!(first, fs::read_to_string(&path).unwrap());
+    }
+
+    #[test]
+    fn key_changes_with_domain_and_binary_version() {
+        let canonical = "{}";
+        let base = hash_cache_key(KEY_DOMAIN, env!("CARGO_PKG_VERSION"), canonical);
+        assert_eq!(KEY_DOMAIN, b"authoof-ir-cache-v2\0");
+        assert_ne!(
+            base,
+            hash_cache_key(
+                b"authoof-ir-cache-v1\0",
+                env!("CARGO_PKG_VERSION"),
+                canonical
+            )
+        );
+        assert_ne!(base, hash_cache_key(KEY_DOMAIN, "0.0.0", canonical));
+    }
+
+    #[test]
+    fn transient_failures_are_never_cacheable() {
+        let transient = [
+            "solver timeout",
+            "Solver Timeout",
+            "solver returned unknown: incomplete",
+            "solver worker crashed",
+            "protocol error: unexpected response",
+            "request timed out",
+            "out of memory",
+            "memout while solving",
+        ];
+        for reason in transient {
+            let outcome = VerificationOutcome::Unmodeled {
+                reason: reason.to_owned(),
+            };
+            assert!(!is_cacheable(&outcome), "must not cache {reason:?}");
+        }
+
+        let deterministic = [
+            "opaque SQL predicate cannot be modeled soundly",
+            "unresolved call to `list_invoices` cannot be modeled soundly",
+            "custom_invariant 'x' expression is not yet supported by the SMT compiler",
+        ];
+        for reason in deterministic {
+            let outcome = VerificationOutcome::Unmodeled {
+                reason: reason.to_owned(),
+            };
+            assert!(is_cacheable(&outcome), "should cache {reason:?}");
+        }
+
+        let cache = IrCache::new();
+        for (index, reason) in transient.into_iter().enumerate() {
+            cache.insert(
+                [u8::try_from(index).unwrap_or(u8::MAX); 32],
+                EndpointVerdict {
+                    endpoint_id: "GET /transient".to_owned(),
+                    span: endpoint().span,
+                    outcome: VerificationOutcome::Unmodeled {
+                        reason: reason.to_owned(),
+                    },
+                },
+            );
+        }
+        assert!(cache.is_empty());
     }
 
     #[test]

@@ -16,7 +16,9 @@ from typing import get_args, get_origin
 
 from fastapi.testclient import TestClient
 
-PROJECT_ROOT = Path(os.environ.get("AUTHPROOF_PROJECT_ROOT", ".")).resolve()
+PROJECT_ROOT = Path(
+    os.environ.get("AUTHOOF_PROJECT_ROOT") or os.environ.get("AUTHPROOF_PROJECT_ROOT", ".")
+).resolve()
 
 
 def _load_app(relative_path: str):

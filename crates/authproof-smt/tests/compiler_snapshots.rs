@@ -33,6 +33,8 @@ fn snapshot_vuln_01() {
         )],
         span: span(51),
         unmodeled_notes: Vec::new(),
+        session_gucs: Vec::new(),
+        referenced_functions: Vec::new(),
     };
     let workspace = workspace_with(
         &endpoint,
@@ -73,6 +75,8 @@ fn snapshot_vuln_04() {
         )],
         span: span(64),
         unmodeled_notes: Vec::new(),
+        session_gucs: Vec::new(),
+        referenced_functions: Vec::new(),
     };
     let workspace = workspace_with(
         &endpoint,
@@ -109,6 +113,8 @@ fn snapshot_vuln_07() {
         )],
         span: span(55),
         unmodeled_notes: Vec::new(),
+        session_gucs: Vec::new(),
+        referenced_functions: Vec::new(),
     };
     let workspace = workspace_with(
         &endpoint,
@@ -145,6 +151,8 @@ fn snapshot_safe_01() {
         )],
         span: span(52),
         unmodeled_notes: Vec::new(),
+        session_gucs: Vec::new(),
+        referenced_functions: Vec::new(),
     };
     let workspace = workspace_with(
         &endpoint,
@@ -181,6 +189,8 @@ fn snapshot_safe_07() {
         )],
         span: span(54),
         unmodeled_notes: Vec::new(),
+        session_gucs: Vec::new(),
+        referenced_functions: Vec::new(),
     };
     let workspace = workspace_with(
         &endpoint,
@@ -280,6 +290,7 @@ fn base_policy(table: &str, require_rls: bool, route_path: &str, method: HttpMet
         }],
         custom_invariants: Vec::new(),
         custom_guards: Vec::new(),
+        trusted_session_gucs: Vec::new(),
     }
 }
 

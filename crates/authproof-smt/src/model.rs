@@ -125,6 +125,7 @@ mod tests {
             route_rules: Vec::new(),
             custom_invariants: Vec::new(),
             custom_guards: Vec::new(),
+            trusted_session_gucs: Vec::new(),
         }
     }
 

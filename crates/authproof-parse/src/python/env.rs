@@ -28,6 +28,8 @@ pub(crate) struct QuerySpec {
     pub op: QueryOp,
     pub filters: Vec<Predicate>,
     pub uses_service_role: bool,
+    /// Additional tables joined or selected by this query.
+    pub extra_tables: Vec<String>,
     pub dynamic: bool,
     /// Concrete explanation recorded when the builder could not be modeled.
     pub dynamic_note: Option<String>,

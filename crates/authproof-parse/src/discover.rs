@@ -234,6 +234,7 @@ fn discover_routes(
         route_rules: Vec::new(),
         custom_invariants: Vec::new(),
         custom_guards: Vec::new(),
+        trusted_session_gucs: Vec::new(),
     };
     let mut routes = Vec::new();
     for file in files

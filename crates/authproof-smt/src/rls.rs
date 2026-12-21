@@ -123,7 +123,7 @@ mod tests {
     }
 
     fn context<'a>(policy_spec: &'a PolicySpec, workspace: &'a WorkspaceIr) -> SymbolicContext<'a> {
-        SymbolicContext::new(policy_spec, workspace, false)
+        SymbolicContext::new(policy_spec, workspace, false, &[])
     }
 
     fn policy_spec() -> PolicySpec {
@@ -136,6 +136,7 @@ mod tests {
             route_rules: Vec::new(),
             custom_invariants: Vec::new(),
             custom_guards: Vec::new(),
+            trusted_session_gucs: Vec::new(),
         }
     }
 

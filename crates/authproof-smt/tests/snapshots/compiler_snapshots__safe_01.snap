@@ -3,7 +3,7 @@ source: crates/authproof-smt/tests/compiler_snapshots.rs
 expression: render(&scripts)
 ---
 === GET /api/invoices/{invoice_id} [authentication] rule #0 ===
-; authproof-smt check: GET /api/invoices/{invoice_id} [authentication] rule #0
+; authoof-smt check: GET /api/invoices/{invoice_id} [authentication] rule #0
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)
@@ -32,7 +32,7 @@ expression: render(&scripts)
 (pop 1)
 
 === GET /api/invoices/{invoice_id} [role-enforcement] rule #0 ===
-; authproof-smt check: GET /api/invoices/{invoice_id} [role-enforcement] rule #0
+; authoof-smt check: GET /api/invoices/{invoice_id} [role-enforcement] rule #0
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)
@@ -61,7 +61,7 @@ expression: render(&scripts)
 (pop 1)
 
 === GET /api/invoices/{invoice_id} [tenant-isolation] access #0 invoices ===
-; authproof-smt check: GET /api/invoices/{invoice_id} [tenant-isolation] access #0 invoices
+; authoof-smt check: GET /api/invoices/{invoice_id} [tenant-isolation] access #0 invoices
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)
@@ -96,7 +96,7 @@ expression: render(&scripts)
 (pop 1)
 
 === GET /api/invoices/{invoice_id} [vacuity] access #0 invoices (Select) ===
-; authproof-smt check: GET /api/invoices/{invoice_id} [vacuity] access #0 invoices (Select)
+; authoof-smt check: GET /api/invoices/{invoice_id} [vacuity] access #0 invoices (Select)
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)

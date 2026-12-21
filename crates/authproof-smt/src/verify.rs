@@ -235,12 +235,12 @@ pub(crate) fn execute_endpoint(
     for check in &compiled.violation_checks {
         match run_query(solver, &check.query, MODEL_SYMBOLS, timeout_ms)? {
             QueryOutcome::Sat(model) => {
-                let rule_id = check.rule_id.ok_or_else(|| {
+                let rule_id = check.rule_id.clone().ok_or_else(|| {
                     SolverError::Protocol("violation check is missing a rule id".to_owned())
                 })?;
                 let counter_example = translate_model(&model, policy)?;
                 return Ok(VerificationOutcome::ProvenViolation {
-                    rule_id: rule_id.to_owned(),
+                    rule_id,
                     summary: check.summary.clone(),
                     counter_example,
                     smt_trace: check.query.render_smt2(&check.label, timeout_ms),

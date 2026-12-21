@@ -247,12 +247,26 @@ def dynamic_lookup(name: str, db: Session = Depends(get_db)):
     assert!(access.is_raw_dynamic_sql);
     assert_eq!(access.span.line, 9);
 
-    assert_eq!(endpoint.unmodeled_notes.len(), 1);
-    let note = &endpoint.unmodeled_notes[0];
-    assert!(note.contains("line 9:"), "unexpected note: {note}");
+    assert_eq!(endpoint.unmodeled_notes.len(), 2);
     assert!(
-        note.contains("unresolved dynamic query builder or raw SQL cannot be modeled statically"),
-        "unexpected note: {note}"
+        endpoint
+            .unmodeled_notes
+            .iter()
+            .any(|note| note.contains("line 9:")
+                && note.contains(
+                    "unresolved dynamic query builder or raw SQL cannot be modeled statically"
+                )),
+        "unexpected notes: {:?}",
+        endpoint.unmodeled_notes
+    );
+    assert!(
+        endpoint
+            .unmodeled_notes
+            .iter()
+            .any(|note| note.contains("line 8:")
+                && note.contains("unresolved call to `build_statement` cannot be modeled soundly")),
+        "unexpected notes: {:?}",
+        endpoint.unmodeled_notes
     );
 }
 
@@ -633,7 +647,10 @@ CREATE POLICY accounts_insert_tenant ON accounts
     assert_eq!(select.span.line, 4);
     assert_eq!(
         select.using_expr,
-        Some(eq(resource("accounts", "org_id"), user_field("org_id")))
+        Some(eq(
+            resource("accounts", "org_id"),
+            FieldRef::Guc("app.org_id".to_owned())
+        ))
     );
     assert_eq!(select.with_check_expr, None);
 
@@ -642,7 +659,10 @@ CREATE POLICY accounts_insert_tenant ON accounts
     assert_eq!(insert.using_expr, None);
     assert_eq!(
         insert.with_check_expr,
-        Some(eq(resource("accounts", "org_id"), user_field("org_id")))
+        Some(eq(
+            resource("accounts", "org_id"),
+            FieldRef::Guc("app.org_id".to_owned())
+        ))
     );
 }
 

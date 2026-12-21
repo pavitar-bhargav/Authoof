@@ -3,7 +3,7 @@ source: crates/authproof-smt/tests/compiler_snapshots.rs
 expression: render(&scripts)
 ---
 === GET /api/documents/{document_id} [authentication] rule #0 ===
-; authproof-smt check: GET /api/documents/{document_id} [authentication] rule #0
+; authoof-smt check: GET /api/documents/{document_id} [authentication] rule #0
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)
@@ -32,7 +32,7 @@ expression: render(&scripts)
 (pop 1)
 
 === GET /api/documents/{document_id} [role-enforcement] rule #0 ===
-; authproof-smt check: GET /api/documents/{document_id} [role-enforcement] rule #0
+; authoof-smt check: GET /api/documents/{document_id} [role-enforcement] rule #0
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)
@@ -61,7 +61,7 @@ expression: render(&scripts)
 (pop 1)
 
 === GET /api/documents/{document_id} [tenant-isolation] access #0 documents ===
-; authproof-smt check: GET /api/documents/{document_id} [tenant-isolation] access #0 documents
+; authoof-smt check: GET /api/documents/{document_id} [tenant-isolation] access #0 documents
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)
@@ -96,7 +96,7 @@ expression: render(&scripts)
 (pop 1)
 
 === GET /api/documents/{document_id} [rls-bypass] access #0 documents ===
-; authproof-smt check: GET /api/documents/{document_id} [rls-bypass] access #0 documents
+; authoof-smt check: GET /api/documents/{document_id} [rls-bypass] access #0 documents
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)
@@ -124,7 +124,7 @@ expression: render(&scripts)
 (pop 1)
 
 === GET /api/documents/{document_id} [rls-permissive] access #0 documents ===
-; authproof-smt check: GET /api/documents/{document_id} [rls-permissive] access #0 documents
+; authoof-smt check: GET /api/documents/{document_id} [rls-permissive] access #0 documents
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)
@@ -154,7 +154,7 @@ expression: render(&scripts)
 (pop 1)
 
 === GET /api/documents/{document_id} [vacuity] access #0 documents (Select) ===
-; authproof-smt check: GET /api/documents/{document_id} [vacuity] access #0 documents (Select)
+; authoof-smt check: GET /api/documents/{document_id} [vacuity] access #0 documents (Select)
 (set-option :produce-models true)
 (set-option :print-success false)
 (set-option :timeout 2000)
