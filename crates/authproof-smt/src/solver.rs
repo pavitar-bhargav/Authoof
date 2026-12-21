@@ -418,15 +418,50 @@ mod tests {
         assert_eq!(model.get("x"), Some(&ModelValue::Int(-5)));
     }
 
+    /// Encode the Pigeonhole Principle `PHP(pigeons, holes)` using only `Bool`
+    /// variables and propositional clauses.
+    ///
+    /// Why: the SAT solver is complete on pure `Bool`, so it can never bail out
+    /// with `(incomplete (theory arithmetic))`; it must either decide the
+    /// formula or obey `:timeout`. That makes the timeout test deterministic
+    /// across Z3 builds and operating systems.
+    fn pigeonhole_query(pigeons: usize, holes: usize) -> Query {
+        let var = |pigeon: usize, hole: usize| format!("p{pigeon}_h{hole}");
+        let mut declarations = Vec::with_capacity(pigeons * holes);
+        for pigeon in 0..pigeons {
+            for hole in 0..holes {
+                declarations.push((var(pigeon, hole), Sort::Bool));
+            }
+        }
+        let at_most_one = holes * pigeons * pigeons.saturating_sub(1) / 2;
+        let mut check_assertions = Vec::with_capacity(pigeons + at_most_one);
+        for pigeon in 0..pigeons {
+            let literals: Vec<String> = (0..holes).map(|hole| var(pigeon, hole)).collect();
+            check_assertions.push(format!("(or {})", literals.join(" ")));
+        }
+        for hole in 0..holes {
+            for first in 0..pigeons {
+                for second in (first + 1)..pigeons {
+                    check_assertions.push(format!(
+                        "(not (and {} {}))",
+                        var(first, hole),
+                        var(second, hole)
+                    ));
+                }
+            }
+        }
+        Query {
+            declarations,
+            base_assertions: Vec::new(),
+            check_assertions,
+        }
+    }
+
     #[test]
     fn solver_timeout_returns_unknown_timed_out() {
         let mut solver = Solver::new();
-        let query = Query {
-            declarations: vec![("x".to_owned(), Sort::Int), ("y".to_owned(), Sort::Int)],
-            base_assertions: vec!["(>= x 2)".to_owned(), "(>= y 2)".to_owned()],
-            check_assertions: vec!["(= (* x y) 1000000000000000003)".to_owned()],
-        };
-        let outcome = solver.check(&query, &["x", "y"], 5).unwrap();
+        let query = pigeonhole_query(12, 11);
+        let outcome = solver.check(&query, &[], 1).unwrap();
         match outcome {
             QueryOutcome::Unknown { timed_out, reason } => {
                 assert!(timed_out, "expected timeout reason, got {reason}");
