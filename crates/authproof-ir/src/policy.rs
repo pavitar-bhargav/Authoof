@@ -1,4 +1,4 @@
-//! Typed schema and validation for `authproof.yaml` project policies.
+//! Typed schema and validation for `authoof.yaml` project policies.
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -10,7 +10,7 @@ use crate::model::{AuthGuard, HttpMethod};
 /// The policy schema version supported by this crate.
 pub const SUPPORTED_POLICY_VERSION: u32 = 1;
 
-/// Project policy parsed from `authproof.yaml`.
+/// Project policy parsed from `authoof.yaml`.
 ///
 /// Unknown fields are rejected at every level so configuration typos fail loudly
 /// instead of silently weakening verification.

@@ -396,7 +396,7 @@ fn compile_guard(
                 .find(|rule| rule.name == *name)
             else {
                 return Err(format!(
-                    "custom guard `{name}` is not defined in authproof.yaml"
+                    "custom guard `{name}` is not defined in authoof.yaml"
                 ));
             };
             active.push(name.clone());

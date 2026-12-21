@@ -1,7 +1,7 @@
 //! Python / `FastAPI` / `SQLAlchemy` extraction.
 
 mod analyzer;
-mod ast;
+pub(crate) mod ast;
 mod context;
 mod env;
 mod expr;
@@ -24,6 +24,13 @@ pub(crate) fn extract_file(
     source: &str,
     policy: &PolicySpec,
 ) -> Result<Vec<EndpointIr>, ParseError> {
+    let tree = parse_tree(path, source)?;
+    let ctx = context::build(tree.root_node(), source, path.to_path_buf(), policy);
+    Ok(routes::extract(tree.root_node(), &ctx))
+}
+
+/// Parse one Python source file into a syntax tree, rejecting syntax errors.
+pub(crate) fn parse_tree(path: &Path, source: &str) -> Result<tree_sitter::Tree, ParseError> {
     let mut parser = Parser::new();
     let language: tree_sitter::Language = tree_sitter_python::LANGUAGE.into();
     parser
@@ -40,12 +47,10 @@ pub(crate) fn extract_file(
             column: 1,
             message: "parser produced no syntax tree".to_string(),
         })?;
-    let root = tree.root_node();
-    if root.has_error() {
-        return Err(syntax_error(path, source, root));
+    if tree.root_node().has_error() {
+        return Err(syntax_error(path, source, tree.root_node()));
     }
-    let ctx = context::build(root, source, path.to_path_buf(), policy);
-    Ok(routes::extract(root, &ctx))
+    Ok(tree)
 }
 
 fn syntax_error(path: &Path, source: &str, root: Node<'_>) -> ParseError {

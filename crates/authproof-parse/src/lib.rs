@@ -6,17 +6,22 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod discover;
 mod python;
 mod sql;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use authproof_ir::{EndpointIr, PolicySpec, TableSchema, WorkspaceIr};
 use rayon::prelude::*;
 use thiserror::Error;
 use walkdir::{DirEntry, WalkDir};
+
+pub use discover::{
+    DiscoveredRoute, DiscoveredTable, ProjectDiscovery, TableSource, discover_project,
+};
 
 use crate::sql::{SqlExtraction, TableDelta};
 
@@ -90,6 +95,20 @@ pub enum ParseError {
         /// Grammar loading error.
         message: String,
     },
+    /// A single-file parse target is not a Python source file.
+    #[error("{path}: expected a Python source file (.py)")]
+    UnsupportedFile {
+        /// Requested file path.
+        path: PathBuf,
+    },
+    /// A single-file parse target lies outside the workspace root.
+    #[error("{path}: file is outside the workspace root `{root}`")]
+    OutsideRoot {
+        /// Requested file path.
+        path: PathBuf,
+        /// Workspace root that should contain the file.
+        root: PathBuf,
+    },
 }
 
 /// Parse every Python and SQL file under `root` into deterministic workspace IR.
@@ -107,6 +126,42 @@ pub fn parse_workspace_with_options(
     options: &ParseOptions,
 ) -> Result<WorkspaceIr, ParseError> {
     let files = discover_files(root, options)?;
+    extract_files(&files, policy)
+}
+
+/// Parse one Python file together with every SQL schema file under `root`.
+///
+/// Unrelated Python files are skipped, so this supports fast incremental
+/// verification of a single edited file while keeping the schema context that
+/// governs its tables.
+pub fn parse_file_with_schemas(
+    root: &Path,
+    file: &Path,
+    policy: &PolicySpec,
+) -> Result<WorkspaceIr, ParseError> {
+    parse_file_with_schemas_with_options(root, file, policy, &ParseOptions::default())
+}
+
+/// Parse one Python file plus SQL schemas using explicit discovery options.
+pub fn parse_file_with_schemas_with_options(
+    root: &Path,
+    file: &Path,
+    policy: &PolicySpec,
+    options: &ParseOptions,
+) -> Result<WorkspaceIr, ParseError> {
+    let target = target_source_file(root, file)?;
+    let mut files: Vec<SourceFile> = discover_files(root, options)?
+        .into_iter()
+        .filter(|candidate| {
+            matches!(candidate.kind, SourceKind::Sql) && candidate.relative != target.relative
+        })
+        .collect();
+    files.push(target);
+    files.sort_by(|left, right| left.relative.cmp(&right.relative));
+    extract_files(&files, policy)
+}
+
+fn extract_files(files: &[SourceFile], policy: &PolicySpec) -> Result<WorkspaceIr, ParseError> {
     let results: Vec<Result<FileExtraction, ParseError>> = files
         .par_iter()
         .map(|file| extract_file(file, policy))
@@ -116,6 +171,65 @@ pub fn parse_workspace_with_options(
         accumulator.add(result?);
     }
     Ok(accumulator.finish())
+}
+
+fn target_source_file(root: &Path, file: &Path) -> Result<SourceFile, ParseError> {
+    let normalized_root = normalize_lexical(root);
+    let joined = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        normalized_root.join(file)
+    };
+    let full = normalize_lexical(&joined);
+    let (full, relative) = if let Ok(relative) = full.strip_prefix(&normalized_root) {
+        let relative = normalize_lexical(relative);
+        (full, relative)
+    } else {
+        let canonical_root = fs::canonicalize(root).map_err(|source| ParseError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?;
+        let canonical_file = fs::canonicalize(&full).map_err(|source| ParseError::Io {
+            path: full.clone(),
+            source,
+        })?;
+        let relative = canonical_file
+            .strip_prefix(&canonical_root)
+            .map(Path::to_path_buf)
+            .map_err(|_| ParseError::OutsideRoot {
+                path: file.to_path_buf(),
+                root: root.to_path_buf(),
+            })?;
+        (canonical_file, normalize_lexical(&relative))
+    };
+    let is_python = relative
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("py"));
+    if !is_python {
+        return Err(ParseError::UnsupportedFile {
+            path: file.to_path_buf(),
+        });
+    }
+    Ok(SourceFile {
+        relative,
+        full,
+        kind: SourceKind::Python,
+    })
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 #[derive(Debug, Clone, Copy)]

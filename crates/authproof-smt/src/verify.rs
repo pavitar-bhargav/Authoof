@@ -6,7 +6,9 @@ use authproof_ir::{
     EndpointIr, EndpointVerdict, PolicySpec, VerificationOutcome, VerificationReport, WorkspaceIr,
 };
 use rayon::prelude::*;
+use thiserror::Error;
 
+use crate::cache::{CacheError, IrCache, endpoint_cache_key};
 use crate::compiler::compile_endpoint;
 use crate::expr::Query;
 use crate::model::{MODEL_SYMBOLS, translate_model};
@@ -34,6 +36,50 @@ thread_local! {
     static SOLVER: RefCell<Solver> = RefCell::new(Solver::new());
 }
 
+/// Failure while verifying through the IR cache.
+#[derive(Debug, Error)]
+pub enum CachedVerifyError {
+    /// Z3 invocation failed.
+    #[error(transparent)]
+    Solver(#[from] SolverError),
+    /// Cache key construction or storage failed.
+    #[error(transparent)]
+    Cache(#[from] CacheError),
+}
+
+/// One endpoint verdict plus whether it was served from the cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedEndpointVerdict {
+    /// Verified endpoint verdict.
+    pub verdict: EndpointVerdict,
+    /// True when the verdict came from the cache without invoking Z3.
+    pub cache_hit: bool,
+}
+
+/// Cached workspace verification result with hit/miss counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedReport {
+    /// Verdicts in deterministic source order.
+    pub verdicts: Vec<CachedEndpointVerdict>,
+    /// Number of endpoints served from the cache.
+    pub cache_hits: usize,
+    /// Number of endpoints that invoked the solver.
+    pub cache_misses: usize,
+}
+
+impl CachedReport {
+    /// Collect the verdicts into a deterministic [`VerificationReport`].
+    #[must_use]
+    pub fn report(&self) -> VerificationReport {
+        VerificationReport::new(
+            self.verdicts
+                .iter()
+                .map(|entry| entry.verdict.clone())
+                .collect(),
+        )
+    }
+}
+
 /// Verify every endpoint in `workspace` against `policy`.
 ///
 /// Endpoints are checked in parallel, with one persistent Z3 worker per thread.
@@ -43,6 +89,47 @@ pub fn verify_workspace(
     policy: &PolicySpec,
 ) -> Result<VerificationReport, SolverError> {
     verify_workspace_with_options(workspace, policy, &VerifyOptions::default())
+}
+
+/// Verify every endpoint while reusing verdicts from `cache`.
+pub fn verify_workspace_cached(
+    workspace: &WorkspaceIr,
+    policy: &PolicySpec,
+    cache: &IrCache,
+) -> Result<CachedReport, CachedVerifyError> {
+    verify_workspace_cached_with_options(workspace, policy, &VerifyOptions::default(), cache)
+}
+
+/// Verify every endpoint using explicit solver options and an IR cache.
+pub fn verify_workspace_cached_with_options(
+    workspace: &WorkspaceIr,
+    policy: &PolicySpec,
+    options: &VerifyOptions,
+    cache: &IrCache,
+) -> Result<CachedReport, CachedVerifyError> {
+    let mut verdicts: Vec<CachedEndpointVerdict> = workspace
+        .endpoints
+        .par_iter()
+        .map(|endpoint| {
+            verify_endpoint_cached_with_options(endpoint, workspace, policy, options, cache)
+        })
+        .collect::<Result<Vec<_>, CachedVerifyError>>()?;
+    verdicts.sort_by(|left, right| {
+        let left_verdict = &left.verdict;
+        let right_verdict = &right.verdict;
+        left_verdict
+            .span
+            .file
+            .cmp(&right_verdict.span.file)
+            .then(left_verdict.span.line.cmp(&right_verdict.span.line))
+            .then(left_verdict.endpoint_id.cmp(&right_verdict.endpoint_id))
+    });
+    let cache_hits = verdicts.iter().filter(|entry| entry.cache_hit).count();
+    Ok(CachedReport {
+        cache_misses: verdicts.len() - cache_hits,
+        verdicts,
+        cache_hits,
+    })
 }
 
 /// Verify every endpoint using explicit solver options.
@@ -73,6 +160,52 @@ pub fn verify_endpoint(
     policy: &PolicySpec,
 ) -> Result<VerificationOutcome, SolverError> {
     verify_endpoint_with_options(endpoint, workspace, policy, &VerifyOptions::default())
+}
+
+/// Verify one endpoint while reusing a verdict from `cache` when possible.
+pub fn verify_endpoint_cached(
+    endpoint: &EndpointIr,
+    workspace: &WorkspaceIr,
+    policy: &PolicySpec,
+    cache: &IrCache,
+) -> Result<CachedEndpointVerdict, CachedVerifyError> {
+    verify_endpoint_cached_with_options(
+        endpoint,
+        workspace,
+        policy,
+        &VerifyOptions::default(),
+        cache,
+    )
+}
+
+/// Verify one endpoint using explicit solver options and an IR cache.
+///
+/// A cache hit returns without compiling SMT-LIB2 or invoking Z3.
+pub fn verify_endpoint_cached_with_options(
+    endpoint: &EndpointIr,
+    workspace: &WorkspaceIr,
+    policy: &PolicySpec,
+    options: &VerifyOptions,
+    cache: &IrCache,
+) -> Result<CachedEndpointVerdict, CachedVerifyError> {
+    let key = endpoint_cache_key(endpoint, workspace, policy)?;
+    if let Some(verdict) = cache.get(&key) {
+        return Ok(CachedEndpointVerdict {
+            verdict,
+            cache_hit: true,
+        });
+    }
+    let outcome = verify_endpoint_with_options(endpoint, workspace, policy, options)?;
+    let verdict = EndpointVerdict {
+        endpoint_id: endpoint.id.clone(),
+        span: endpoint.span.clone(),
+        outcome,
+    };
+    cache.insert(key, verdict.clone());
+    Ok(CachedEndpointVerdict {
+        verdict,
+        cache_hit: false,
+    })
 }
 
 /// Verify one endpoint using explicit solver options.

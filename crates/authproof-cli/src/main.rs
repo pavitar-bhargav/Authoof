@@ -1,28 +1,53 @@
-//! Command-line entry point for `authproof`.
+//! Command-line entry point for `authoof`.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod baseline;
+mod bundle;
+mod cli;
+mod commands;
+mod config;
+mod diff;
+mod error;
+mod git;
+mod init;
+mod keys;
+mod mcp;
+mod pipeline;
+mod regen_plan;
+mod regen_tests;
+mod render;
+mod rules;
+mod setup_agent;
+
+use std::process::ExitCode;
+
 use clap::Parser;
+use cli::Cli;
+use render::human::render_error;
 
-/// Deterministic authorization and tenant-isolation verifier.
-#[derive(Debug, Parser)]
-#[command(name = "authproof", version, arg_required_else_help = true)]
-struct Cli {}
-
-fn main() {
-    let _cli = Cli::parse();
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match commands::run(cli) {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("{}", render_error(&error).trim_end());
+            ExitCode::from(2)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Cli;
     use clap::CommandFactory;
+
+    use crate::cli::Cli;
 
     #[test]
     fn version_identifies_the_binary() {
         let version = Cli::command().render_version();
 
-        assert!(version.starts_with("authproof "));
+        assert!(version.starts_with("authoof "));
         assert!(version.contains(env!("CARGO_PKG_VERSION")));
     }
 }

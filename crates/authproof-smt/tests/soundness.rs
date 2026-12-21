@@ -124,7 +124,7 @@ fn undefined_custom_guard_is_unmodeled() {
     let outcome = verify(&endpoint, false, Some(schema(false, Vec::new())));
     assert_unmodeled(
         outcome,
-        &["custom guard `require_api_key` is not defined in authproof.yaml"],
+        &["custom guard `require_api_key` is not defined in authoof.yaml"],
     );
 }
 

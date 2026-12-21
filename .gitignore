@@ -9,10 +9,11 @@ __pycache__/
 .venv/
 venv/
 
-# authproof
-.authproof-baseline.json
+# authoof
+.authoof-baseline.json
 
 # Editors and OS
 .DS_Store
 .idea/
 .vscode/
+.authoof-cache.json

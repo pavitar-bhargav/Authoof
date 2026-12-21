@@ -1,0 +1,153 @@
+name: Authoof
+description: Deterministically verify backend authorization and tenant isolation with SMT (Z3) and upload SARIF results.
+
+inputs:
+  path:
+    description: Project root to verify.
+    required: false
+    default: "."
+  config:
+    description: Path to the authoof policy file.
+    required: false
+    default: "authoof.yaml"
+  baseline:
+    description: Optional baseline file whose recorded violations are suppressed.
+    required: false
+    default: ""
+  upload-sarif:
+    description: Upload authoof.sarif to GitHub code scanning.
+    required: false
+    default: "true"
+  fail-on-violation:
+    description: Exit non-zero when Authoof proves a violation.
+    required: false
+    default: "true"
+  version:
+    description: Authoof release tag or "latest".
+    required: false
+    default: "latest"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Authoof
+      shell: bash
+      env:
+        AUTHOOF_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        arch="$(uname -m)"
+        case "$arch" in
+          x86_64) target="x86_64-unknown-linux-gnu" ;;
+          aarch64|arm64) target="aarch64-unknown-linux-gnu" ;;
+          *)
+            echo "::error::Unsupported runner architecture: $arch" >&2
+            exit 1
+            ;;
+        esac
+
+        if [ "$AUTHOOF_VERSION" = "latest" ]; then
+          base="https://github.com/pavitar-bhargav/Authoof/releases/latest/download"
+        else
+          tag="$AUTHOOF_VERSION"
+          case "$tag" in
+            v*) ;;
+            *) tag="v$tag" ;;
+          esac
+          base="https://github.com/pavitar-bhargav/Authoof/releases/download/$tag"
+        fi
+
+        asset="authoof-${target}.tar.gz"
+        download_dir="${RUNNER_TEMP}/authoof-download"
+        install_dir="${RUNNER_TEMP}/authoof-bin"
+        rm -rf "$download_dir" "$install_dir"
+        mkdir -p "$download_dir" "$install_dir"
+
+        curl --fail --location --retry 3 --silent --show-error \
+          --output "${download_dir}/${asset}" \
+          "${base}/${asset}"
+        curl --fail --location --retry 3 --silent --show-error \
+          --output "${download_dir}/checksums.txt" \
+          "${base}/checksums.txt"
+
+        expected="$(awk -v file="$asset" '$2 == file { print $1 }' "${download_dir}/checksums.txt")"
+        if [ -z "$expected" ]; then
+          echo "::error::checksums.txt does not contain an entry for ${asset}" >&2
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual="$(sha256sum "${download_dir}/${asset}" | awk '{ print $1 }')"
+        else
+          actual="$(shasum -a 256 "${download_dir}/${asset}" | awk '{ print $1 }')"
+        fi
+        if [ "$expected" != "$actual" ]; then
+          echo "::error::SHA-256 mismatch for ${asset}: expected ${expected}, got ${actual}" >&2
+          exit 1
+        fi
+
+        tar -xzf "${download_dir}/${asset}" -C "$install_dir"
+        chmod +x "${install_dir}/authoof"
+        echo "$install_dir" >> "$GITHUB_PATH"
+        "${install_dir}/authoof" --version
+
+    - name: Ensure Z3 is installed
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v z3 >/dev/null 2>&1; then
+          z3 --version
+          exit 0
+        fi
+        if command -v apt-get >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y z3
+          z3 --version
+          exit 0
+        fi
+        echo "::error::z3 is required but was not found and apt-get is unavailable" >&2
+        exit 1
+
+    - name: Run Authoof check
+      id: check
+      shell: bash
+      env:
+        AUTHOOF_PATH: ${{ inputs.path }}
+        AUTHOOF_CONFIG: ${{ inputs.config }}
+        AUTHOOF_BASELINE: ${{ inputs.baseline }}
+      run: |
+        set -uo pipefail
+        args=("$AUTHOOF_PATH" --format sarif)
+        # The default input matches the CLI's own default; omitting --config
+        # preserves the CLI's legacy authproof.yaml fallback.
+        if [ -n "$AUTHOOF_CONFIG" ] && [ "$AUTHOOF_CONFIG" != "authoof.yaml" ]; then
+          config="$AUTHOOF_CONFIG"
+          if [ ! -e "$config" ] && [ -e "$AUTHOOF_PATH/$config" ]; then
+            config="$AUTHOOF_PATH/$config"
+          fi
+          args+=(--config "$config")
+        fi
+        if [ -n "$AUTHOOF_BASELINE" ]; then
+          args+=(--baseline "$AUTHOOF_BASELINE")
+        fi
+        set +e
+        authoof check "${args[@]}" > authoof.sarif
+        status=$?
+        set -e
+        echo "exit-code=$status" >> "$GITHUB_OUTPUT"
+        if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+          echo "::error::authoof check failed with exit code $status" >&2
+          exit "$status"
+        fi
+
+    - name: Upload SARIF
+      if: ${{ always() && inputs.upload-sarif == 'true' && steps.check.outcome == 'success' && steps.check.outputs.exit-code != '' }}
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: authoof.sarif
+
+    - name: Fail on violation
+      if: ${{ always() && inputs.fail-on-violation == 'true' && steps.check.outputs.exit-code == '1' }}
+      shell: bash
+      run: |
+        echo "::error::Authoof found authorization or tenant-isolation violations." >&2
+        exit 1
