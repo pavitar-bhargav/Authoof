@@ -45,7 +45,32 @@ jobs:
 
       - name: Install Z3 (macOS)
         if: runner.os == 'macOS'
-        run: brew install z3
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) arch=x64 ;;
+            arm64|aarch64) arch=arm64 ;;
+            *) echo "Unsupported macOS architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          archive="$RUNNER_TEMP/z3.zip"
+          curl -fsSL -o "$archive" \
+            "https://github.com/Z3Prover/z3/releases/download/z3-5.5.0/z3-5.5.0-${arch}-osx-13.3.zip"
+          if [ "$arch" = "x64" ]; then
+            echo "20039fc7c6d9298da5deca1bee8d2f38a5ab820080fbaa9b3df02875f2c286f1  $archive" \
+              | shasum -a 256 -c -
+          fi
+          dest="$RUNNER_TEMP/z3"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          unzip -q "$archive" -d "$dest"
+          z3_bin_dir="$(find "$dest" -type d -path '*/bin' | head -n 1)"
+          if [ -z "$z3_bin_dir" ] || [ ! -f "$z3_bin_dir/z3" ]; then
+            echo "Z3 binary not found under $dest" >&2
+            exit 1
+          fi
+          chmod +x "$z3_bin_dir/z3"
+          echo "$z3_bin_dir" >> "$GITHUB_PATH"
+          "$z3_bin_dir/z3" --version
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
