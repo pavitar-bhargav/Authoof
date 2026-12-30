@@ -137,7 +137,7 @@ For Cursor, place the same object in `.cursor/mcp.json`.
 
 ## Signed compliance proof bundles
 
-`authoof prove` runs verification and signs the verdict report with Ed25519. `verify-bundle` checks the signature and report offline against the trusted public key. `prove` requires a clean git working tree so the bundle identifies an exact commit.
+`authoof prove` runs verification and signs the verdict report with Ed25519. `verify-bundle` checks the signature and report offline against the trusted public key. `prove` records the git commit SHA and whether the working tree was dirty; `verify-bundle` rejects bundles produced from a dirty tree so a clean proof identifies an exact commit. Commit your changes and re-run `prove` before distributing a bundle.
 
 ```sh
 authoof keygen --out-private authoof.key --out-public authoof.pub
@@ -145,7 +145,7 @@ authoof prove . --key authoof.key --out compliance.authoof.json
 authoof verify-bundle compliance.authoof.json --public-key authoof.pub
 ```
 
-The bundle records the commit SHA, policy SHA-256, per-endpoint verdicts, SMT-LIB2 script hashes, and summary counts. A bundle containing a proven violation is rejected by `verify-bundle` as a clean proof; use it as evidence of findings, not as a passing attestation.
+The bundle records the commit SHA, git dirty flag, policy SHA-256, per-endpoint verdicts, SMT-LIB2 script hashes, and summary counts. `verify-bundle` rejects bundles from a dirty working tree, bundles containing proven violations, and any tampered payload or signature; unmodeled endpoints are recorded in the bundle summary.
 
 ## What Authoof proves vs. what it does not prove
 
@@ -158,7 +158,8 @@ The bundle records the commit SHA, policy SHA-256, per-endpoint verdicts, SMT-LI
 **What it does not prove.**
 
 - It is not a general-purpose SAST tool. It does not check SQL injection, XSS, authentication implementation, secrets, or business logic outside the policy's role and tenant predicates.
-- It models the supported adapter surface: Python `FastAPI` routes (decorators, `APIRouter` prefixes, dependencies, guards), `SQLAlchemy` queries (`Query`/`select`/`update`/`delete`), and SQL files parsed with `sqlparser` (schemas, migrations, PostgreSQL RLS policies). Other languages, frameworks, and unreachable/unsupported ORM patterns are not silently accepted; they appear as `Unmodeled` when encountered on a discovered endpoint.
+- It models the supported adapter surface: Python `FastAPI` routes (decorators, `APIRouter` prefixes, dependencies, guards), `SQLAlchemy` queries (`Query`/`select`/`update`/`delete`), and SQL files parsed with `sqlparser` (schemas, migrations, PostgreSQL RLS policies and policy/function alterations). Other languages, frameworks, and unreachable/unsupported ORM patterns are not silently accepted; they appear as `Unmodeled` when encountered on a discovered endpoint.
+- Router mounts are resolved within the declaring module, including repeated mounts of the same router with different prefixes or dependencies. When a module imports and mounts a router from another file (for example `from routers import router as invoice_router; app.include_router(invoice_router, prefix="/api")`) or computes mounts dynamically, the include cannot be modeled statically: every router-backed endpoint in the workspace is reported as `Unmodeled` rather than assumed mounted or unmounted.
 - Dynamic SQL, unresolved helper indirection beyond the supported analysis, opaque filters, and solver timeouts are `Unmodeled` — never counted as `ProvenSafe`. Summary output always accounts for them separately; pass `--strict-unmodeled` in CI to fail on any of them.
 - The proof is as accurate as the declared policy. Tables or routes omitted from `authoof.yaml`, wrong tenant columns, or misconfigured exemptions are outside what Z3 checks. `authoof init` drafts a starting point; review it.
 - Runtime semantics not represented in the IR (database triggers, application middleware outside the analyzed route graph, serialization, concurrency) are outside the model. Z3 reasons over the encoded authorization predicates, not over a full execution of the Python interpreter or database.
