@@ -11,6 +11,7 @@ use std::path::Path;
 use authproof_smt::IrCache;
 use serde_json::{Value, json};
 
+use crate::output::stderr_line;
 use tools::{ServerState, ToolError};
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -34,7 +35,7 @@ pub fn serve(root: &Path, config_path: &Path, timeout_ms: u64) -> u8 {
         let line = match line {
             Ok(line) => line,
             Err(error) => {
-                eprintln!("authoof mcp: failed to read stdin: {error}");
+                stderr_line(&format!("authoof mcp: failed to read stdin: {error}"));
                 return 1;
             }
         };
@@ -47,12 +48,14 @@ pub fn serve(root: &Path, config_path: &Path, timeout_ms: u64) -> u8 {
         let serialized = match serde_json::to_string(&response) {
             Ok(serialized) => serialized,
             Err(error) => {
-                eprintln!("authoof mcp: failed to serialize response: {error}");
+                stderr_line(&format!(
+                    "authoof mcp: failed to serialize response: {error}"
+                ));
                 continue;
             }
         };
         if let Err(error) = writeln!(writer, "{serialized}").and_then(|()| writer.flush()) {
-            eprintln!("authoof mcp: failed to write stdout: {error}");
+            stderr_line(&format!("authoof mcp: failed to write stdout: {error}"));
             return 1;
         }
     }
@@ -103,7 +106,7 @@ fn handle_line(line: &str, state: &ServerState) -> Option<Value> {
     }
     if is_notification {
         if method != "notifications/initialized" {
-            eprintln!("authoof mcp: ignoring notification `{method}`");
+            stderr_line(&format!("authoof mcp: ignoring notification `{method}`"));
         }
         return None;
     }
@@ -158,7 +161,9 @@ fn call_tool(id: &Value, params: Option<&Value>, state: &ServerState) -> Value {
             let text = match serde_json::to_string_pretty(&payload) {
                 Ok(text) => text,
                 Err(error) => {
-                    eprintln!("authoof mcp: failed to serialize tool result: {error}");
+                    stderr_line(&format!(
+                        "authoof mcp: failed to serialize tool result: {error}"
+                    ));
                     "{}".to_owned()
                 }
             };

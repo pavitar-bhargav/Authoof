@@ -9,6 +9,7 @@ use crate::cli::{
     ReportArgs, SetupAgentArgs, VerifyBundleArgs,
 };
 use crate::error::CliError;
+use crate::output::{stderr_line, stdout_line, write_stdout};
 use crate::render::report_html;
 use crate::render::{human, json, sarif};
 use crate::{baseline, bundle, config, git, init, keys, mcp, pipeline, regen_tests, setup_agent};
@@ -68,14 +69,14 @@ fn run_check(args: &CheckArgs) -> Result<u8, CliError> {
     }
     if let Some(dir) = &args.emit_tests {
         let path = regen_tests::write_tests(dir, &evaluation)?;
-        eprintln!("Wrote regression tests to {}", path.display());
+        stderr_line(&format!("Wrote regression tests to {}", path.display()));
     }
     let summary = evaluation.summary();
     let failed = summary.new_violations > 0 || (args.strict_unmodeled && summary.unmodeled > 0);
     match args.format {
-        OutputFormat::Human => print!("{}", human::render_human(&evaluation)),
-        OutputFormat::Json => println!("{}", json::render_json(&evaluation)?),
-        OutputFormat::Sarif => println!("{}", sarif::render_sarif(&evaluation)?),
+        OutputFormat::Human => write_stdout(&human::render_human(&evaluation))?,
+        OutputFormat::Json => stdout_line(&json::render_json(&evaluation)?)?,
+        OutputFormat::Sarif => stdout_line(&sarif::render_sarif(&evaluation)?)?,
     }
     Ok(u8::from(failed))
 }
@@ -91,10 +92,10 @@ fn run_baseline(args: &BaselineArgs) -> Result<u8, CliError> {
         None,
     )?;
     let (path, count) = baseline::write_baseline(&args.path, &evaluation.report)?;
-    println!(
+    stdout_line(&format!(
         "Wrote {count} violation fingerprint(s) to {}",
         path.display()
-    );
+    ))?;
     Ok(0)
 }
 
@@ -115,16 +116,26 @@ fn run_report(args: &ReportArgs) -> Result<u8, CliError> {
         path: args.out.clone(),
         source,
     })?;
-    println!("Wrote permissions report to {}", args.out.display());
+    stdout_line(&format!(
+        "Wrote permissions report to {}",
+        args.out.display()
+    ))?;
     Ok(0)
 }
 
 fn run_keygen(args: &KeygenArgs) -> Result<u8, CliError> {
+    keys::ensure_distinct_paths(&args.out_private, &args.out_public)?;
     let keypair = keys::generate_keypair();
     keys::write_private_key(&args.out_private, &keypair.private_key)?;
     keys::write_public_key(&args.out_public, &keypair.public_key)?;
-    println!("Wrote private key to {}", args.out_private.display());
-    println!("Wrote public key to {}", args.out_public.display());
+    stdout_line(&format!(
+        "Wrote private key to {}",
+        args.out_private.display()
+    ))?;
+    stdout_line(&format!(
+        "Wrote public key to {}",
+        args.out_public.display()
+    ))?;
     Ok(0)
 }
 
@@ -133,9 +144,15 @@ fn run_prove(args: &ProveArgs) -> Result<u8, CliError> {
     let (policy, config_path) = config::load_policy(&args.path, args.config.as_deref())?;
     let commit = git::commit_info(&args.path)?;
     let evaluation = pipeline::evaluate(&args.path, &config_path, &policy, timeout_ms, None, None)?;
+    if evaluation.report.verdicts.is_empty() {
+        return Err(CliError::NoEndpoints);
+    }
     let signing_key = keys::load_signing_key(&args.key)?;
     bundle::write_bundle(&args.out, &evaluation, &config_path, &commit, &signing_key)?;
-    println!("Wrote signed proof bundle to {}", args.out.display());
+    stdout_line(&format!(
+        "Wrote signed proof bundle to {}",
+        args.out.display()
+    ))?;
     Ok(0)
 }
 
@@ -147,11 +164,13 @@ fn run_verify_bundle(args: &VerifyBundleArgs) -> Result<u8, CliError> {
     })?;
     match bundle::verify_bundle(&bytes, &verifying_key) {
         Ok(()) => {
-            println!("Proof bundle verified: valid signature, zero violations, clean worktree.");
+            stdout_line(
+                "Proof bundle verified: valid signature, zero violations, clean worktree.",
+            )?;
             Ok(0)
         }
         Err(message) => {
-            eprintln!("proof bundle verification failed: {message}");
+            stderr_line(&format!("proof bundle verification failed: {message}"));
             Ok(1)
         }
     }
@@ -170,7 +189,7 @@ fn run_mcp(args: &McpArgs) -> Result<u8, CliError> {
 }
 
 fn run_setup_agent(args: &SetupAgentArgs) -> Result<u8, CliError> {
-    println!("{}", setup_agent::render(&args.path)?);
+    stdout_line(&setup_agent::render(&args.path)?)?;
     Ok(0)
 }
 

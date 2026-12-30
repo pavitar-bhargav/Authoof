@@ -145,6 +145,9 @@ fn build_payload(
             smt2_sha256: smt2_sha256(evaluation, endpoint),
         });
     }
+    if endpoints.is_empty() {
+        return Err(CliError::NoEndpoints);
+    }
     let summary = evaluation.summary();
     let payload = Payload {
         schema_version: SCHEMA_VERSION,
@@ -213,6 +216,12 @@ fn validate_payload(payload: &Payload) -> Result<(), String> {
             "unsupported bundle schema_version {} (supported: {SCHEMA_VERSION})",
             payload.schema_version
         ));
+    }
+    if payload.endpoints.is_empty() {
+        return Err(
+            "bundle contains no endpoint verdicts; a clean proof requires at least one endpoint"
+                .to_owned(),
+        );
     }
     let mut proven_safe = 0;
     let mut violations = 0;

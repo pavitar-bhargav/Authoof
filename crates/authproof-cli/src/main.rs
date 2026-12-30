@@ -13,6 +13,7 @@ mod git;
 mod init;
 mod keys;
 mod mcp;
+mod output;
 mod pipeline;
 mod regen_plan;
 mod regen_tests;
@@ -24,6 +25,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use cli::Cli;
+use output::stderr_line;
 use render::human::render_error;
 
 fn main() -> ExitCode {
@@ -31,7 +33,7 @@ fn main() -> ExitCode {
     match commands::run(cli) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("{}", render_error(&error).trim_end());
+            stderr_line(render_error(&error).trim_end());
             ExitCode::from(2)
         }
     }

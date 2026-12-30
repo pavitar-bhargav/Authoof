@@ -1,8 +1,9 @@
 //! Minimal Ed25519 key generation, raw base64 encoding, signing, and verification.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
@@ -29,6 +30,60 @@ pub fn generate_keypair() -> KeyPair {
         private_key: STANDARD.encode(signing_key.to_bytes()),
         public_key: STANDARD.encode(signing_key.verifying_key().to_bytes()),
     }
+}
+
+/// Reject key output paths that resolve to the same file.
+pub fn ensure_distinct_paths(private: &Path, public: &Path) -> Result<(), CliError> {
+    if resolve_path(private) == resolve_path(public) {
+        return Err(CliError::KeyPathCollision {
+            path: private.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+fn resolve_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let absolute = lexical_normalize(&absolute);
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut current = absolute.as_path();
+    loop {
+        if let Some(name) = current.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for component in suffix.iter().rev() {
+                base.push(component);
+            }
+            return lexical_normalize(&base);
+        }
+        current = parent;
+    }
+    lexical_normalize(&absolute)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 /// Write a private key with owner-only permissions (`0600` on Unix).
@@ -222,4 +277,30 @@ pub fn fingerprint(verifying_key: &VerifyingKey) -> String {
         "sha256:{}",
         hex::encode(Sha256::digest(verifying_key.to_bytes()))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{CliError, ensure_distinct_paths};
+
+    #[test]
+    fn equivalent_key_paths_are_rejected() {
+        assert!(matches!(
+            ensure_distinct_paths(
+                Path::new("keys/private.key"),
+                Path::new("keys/../keys/private.key")
+            ),
+            Err(CliError::KeyPathCollision { .. })
+        ));
+    }
+
+    #[test]
+    fn distinct_key_paths_are_accepted() {
+        assert!(
+            ensure_distinct_paths(Path::new("keys/private.key"), Path::new("keys/public.key"))
+                .is_ok()
+        );
+    }
 }

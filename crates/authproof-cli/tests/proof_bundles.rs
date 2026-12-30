@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
+use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tempfile::tempdir;
@@ -326,4 +327,103 @@ fn verify_bundle_rejects_malformed_json_without_panicking() {
     assert_eq!(code(&rejected), 1);
     assert!(stderr(&rejected).contains("proof bundle verification failed"));
     assert!(stderr(&rejected).contains("not valid JSON"));
+}
+
+#[test]
+fn keygen_rejects_same_private_and_public_path_without_clobbering() {
+    let temp = tempdir().unwrap();
+    let key_path = temp.path().join("keys/key");
+    fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+    fs::write(&key_path, "sentinel key material").unwrap();
+
+    let output = run(authoof()
+        .arg("keygen")
+        .arg("--out-private")
+        .arg(&key_path)
+        .arg("--out-public")
+        .arg(temp.path().join("keys/sub/../key")));
+    assert_eq!(code(&output), 2, "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("same file"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(&key_path).unwrap(),
+        "sentinel key material"
+    );
+}
+
+#[test]
+fn prove_rejects_workspace_with_zero_endpoints() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::copy(
+        common::corpus_dir(SAFE_FIXTURE).join("authproof.yaml"),
+        repo.join("authproof.yaml"),
+    )
+    .unwrap();
+    fs::write(repo.join("README.md"), "schema-only workspace\n").unwrap();
+    init_git_repo(&repo);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "initial"]);
+
+    let (private_key, _) = keygen(temp.path());
+    let bundle_path = temp.path().join("out/proof-bundle.json");
+    let output = run(authoof()
+        .arg("prove")
+        .arg(&repo)
+        .arg("--key")
+        .arg(&private_key)
+        .arg("--out")
+        .arg(&bundle_path));
+    assert_eq!(code(&output), 2, "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("no API endpoints were discovered"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert!(!bundle_path.exists());
+    assert_eq!(stdout(&output), "");
+}
+
+#[test]
+fn verify_bundle_rejects_validly_signed_bundle_with_zero_endpoints() {
+    let temp = tempdir().unwrap();
+    let signing_key = SigningKey::from_bytes(&[7_u8; 32]);
+    let public = signing_key.verifying_key();
+    let public_b64 = base64::engine::general_purpose::STANDARD.encode(public.to_bytes());
+    let public_path = temp.path().join("public.key");
+    fs::write(&public_path, format!("{public_b64}\n")).unwrap();
+
+    let payload = json!({
+        "schema_version": 1,
+        "tool_version": "0.1.1",
+        "generated_at": "2026-01-01T00:00:00Z",
+        "git": {"commit_sha": "deadbeef", "dirty": false},
+        "policy_sha256": "00",
+        "endpoints": [],
+        "summary": {"proven_safe": 0, "violations": 0, "unmodeled": 0, "total": 0},
+    });
+    let canonical = serde_json::to_string(&payload).unwrap();
+    let signature = base64::engine::general_purpose::STANDARD
+        .encode(signing_key.sign(canonical.as_bytes()).to_bytes());
+    let fingerprint = format!("sha256:{}", hex::encode(Sha256::digest(public.to_bytes())));
+    let bundle = json!({
+        "payload": payload,
+        "signature": signature,
+        "public_key_fingerprint": fingerprint,
+    });
+    let bundle_path = temp.path().join("empty-bundle.json");
+    fs::write(&bundle_path, serde_json::to_string_pretty(&bundle).unwrap()).unwrap();
+
+    let rejected = verify(&bundle_path, &public_path);
+    assert_eq!(code(&rejected), 1, "stderr: {}", stderr(&rejected));
+    assert!(
+        stderr(&rejected).contains("no endpoint verdicts"),
+        "stderr: {}",
+        stderr(&rejected)
+    );
+    assert_eq!(stdout(&rejected), "");
 }

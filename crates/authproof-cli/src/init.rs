@@ -10,6 +10,7 @@ use authproof_parse::{ProjectDiscovery, discover_project};
 
 use crate::config::validate_root;
 use crate::error::CliError;
+use crate::output::stdout_line;
 use crate::rules::{format_guards, method_str};
 
 /// Scan `root`, write a starter policy, and print a concise discovery summary.
@@ -47,7 +48,7 @@ pub fn run(root: &Path, force: bool) -> Result<u8, CliError> {
         source,
     })?;
 
-    print_summary(&discovery, &roles, &config_path, root);
+    print_summary(&discovery, &roles, &config_path, root)?;
     Ok(0)
 }
 
@@ -181,13 +182,13 @@ fn print_summary(
     roles: &BTreeSet<String>,
     config_path: &Path,
     root: &Path,
-) {
+) -> Result<(), CliError> {
     let tables = discovery
         .tables
         .iter()
         .map(|table| table.name.as_str())
         .collect::<Vec<_>>();
-    println!(
+    stdout_line(&format!(
         "Detected {} table(s): {}",
         tables.len(),
         if tables.is_empty() {
@@ -195,22 +196,23 @@ fn print_summary(
         } else {
             tables.join(", ")
         }
-    );
-    println!("Detected {} route(s):", discovery.routes.len());
+    ))?;
+    stdout_line(&format!("Detected {} route(s):", discovery.routes.len()))?;
     for route in &discovery.routes {
-        println!(
+        stdout_line(&format!(
             "  {} {} [guards: {}]",
             method_str(route.method),
             route.path,
             format_guards(&route.guards)
-        );
+        ))?;
     }
-    println!(
+    stdout_line(&format!(
         "Detected {} role(s): {}",
         roles.len(),
         roles.iter().cloned().collect::<Vec<_>>().join(", ")
-    );
-    println!("Wrote {}", config_path.display());
-    println!();
-    println!("Next: authoof check {}", root.display());
+    ))?;
+    stdout_line(&format!("Wrote {}", config_path.display()))?;
+    stdout_line("")?;
+    stdout_line(&format!("Next: authoof check {}", root.display()))?;
+    Ok(())
 }

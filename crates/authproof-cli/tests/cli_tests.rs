@@ -656,3 +656,22 @@ fn baseline_rejects_unknown_fields() {
         stderr(&nested)
     );
 }
+
+#[test]
+fn broken_stdout_pipe_does_not_panic_or_write_stderr() {
+    use std::process::Stdio;
+
+    let mut child = authoof()
+        .arg("check")
+        .arg(corpus_dir(SAFE_FIXTURE))
+        .arg("--format")
+        .arg("json")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+}
