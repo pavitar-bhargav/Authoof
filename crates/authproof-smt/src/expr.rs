@@ -521,11 +521,28 @@ fn sanitize(name: &str) -> String {
         if byte.is_ascii_alphanumeric() || byte == b'_' {
             sanitized.push(char::from(byte));
         } else {
-            let _ = write!(sanitized, "_{byte:02x}");
+            // Why: `$` is a valid SMT-LIB simple-symbol character but not a
+            // Python/SQL identifier character, so escaping every non-identifier
+            // byte as `$xx` is injective without changing ordinary names.
+            let _ = write!(sanitized, "${byte:02x}");
         }
     }
     if sanitized.is_empty() {
         sanitized.push('_');
     }
     sanitized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize;
+
+    #[test]
+    fn sanitize_is_injective_for_escaped_names() {
+        assert_eq!(sanitize("org_id"), "org_id");
+        assert_eq!(sanitize("a-b"), "a$2db");
+        assert_eq!(sanitize("a$2db"), "a$242db");
+        assert_eq!(sanitize("app.tenant_id"), "app$2etenant_id");
+        assert_ne!(sanitize("a-b"), sanitize("a_2db"));
+    }
 }
