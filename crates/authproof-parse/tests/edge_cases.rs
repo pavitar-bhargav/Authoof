@@ -941,3 +941,148 @@ app.include_router(invoice_router, prefix=\"/api\", dependencies=[Depends(get_cu
         endpoint.unmodeled_notes
     );
 }
+
+#[test]
+fn alter_policy_apply_updates_existing_policy() {
+    let workspace = Workspace::new("alter-policy-apply");
+    workspace.write(
+        "schema.sql",
+        "\
+CREATE TABLE invoices (id integer, org_id integer);
+CREATE POLICY tenant ON invoices USING (org_id = current_setting('app.tenant_id')::int);
+ALTER POLICY tenant ON invoices USING (true) WITH CHECK (true);
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.tables.len(), 1);
+    assert_eq!(ir.tables[0].policies.len(), 1);
+    let policy = &ir.tables[0].policies[0];
+    assert_eq!(policy.name, "tenant");
+    assert_eq!(policy.using_expr, Some(Predicate::Const(true)));
+    assert_eq!(policy.with_check_expr, Some(Predicate::Const(true)));
+}
+
+#[test]
+fn alter_policy_rename_updates_policy_name() {
+    let workspace = Workspace::new("alter-policy-rename");
+    workspace.write(
+        "schema.sql",
+        "\
+CREATE TABLE invoices (id integer, org_id integer);
+CREATE POLICY old_name ON invoices USING (org_id = 1);
+ALTER POLICY old_name ON invoices RENAME TO new_name;
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.tables[0].policies.len(), 1);
+    assert_eq!(ir.tables[0].policies[0].name, "new_name");
+}
+
+#[test]
+fn drop_policy_removes_policy() {
+    let workspace = Workspace::new("drop-policy");
+    workspace.write(
+        "schema.sql",
+        "\
+CREATE TABLE invoices (id integer, org_id integer);
+CREATE POLICY tenant ON invoices USING (org_id = 1);
+DROP POLICY tenant ON invoices;
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.tables[0].policies, Vec::<authproof_ir::RlsPolicy>::new());
+}
+
+#[test]
+fn duplicate_create_policy_replaces_same_name() {
+    let workspace = Workspace::new("duplicate-policy");
+    workspace.write(
+        "schema.sql",
+        "\
+CREATE TABLE invoices (id integer, org_id integer);
+CREATE POLICY tenant ON invoices USING (org_id = 1);
+DROP POLICY tenant ON invoices;
+CREATE POLICY tenant ON invoices USING (true);
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.tables[0].policies.len(), 1);
+    assert_eq!(
+        ir.tables[0].policies[0].using_expr,
+        Some(Predicate::Const(true))
+    );
+}
+
+#[test]
+fn alter_and_drop_function_update_security_definer_state() {
+    let workspace = Workspace::new("alter-drop-function");
+    workspace.write(
+        "functions.sql",
+        "\
+CREATE FUNCTION bump() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;
+ALTER FUNCTION bump() SECURITY DEFINER;
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.security_definer_functions, vec!["bump"]);
+
+    let workspace = Workspace::new("alter-function-invoker");
+    workspace.write(
+        "functions.sql",
+        "\
+CREATE FUNCTION bump() RETURNS integer LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;
+ALTER FUNCTION bump() SECURITY INVOKER;
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.security_definer_functions, Vec::<String>::new());
+
+    let workspace = Workspace::new("drop-function");
+    workspace.write(
+        "functions.sql",
+        "\
+CREATE FUNCTION bump() RETURNS integer LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;
+DROP FUNCTION bump();
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.security_definer_functions, Vec::<String>::new());
+}
+
+#[test]
+fn alter_function_rename_preserves_security_definer() {
+    let workspace = Workspace::new("rename-function");
+    workspace.write(
+        "functions.sql",
+        "\
+CREATE FUNCTION old_name() RETURNS integer LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;
+ALTER FUNCTION old_name() RENAME TO new_name;
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.security_definer_functions, vec!["new_name"]);
+}
+
+#[test]
+fn alter_policy_applies_across_migration_files() {
+    let workspace = Workspace::new("alter-policy-cross-file");
+    workspace.write(
+        "migrations/001_init.sql",
+        "\
+CREATE TABLE invoices (id integer, org_id integer);
+CREATE POLICY tenant ON invoices USING (org_id = current_setting('app.tenant_id')::int);
+",
+    );
+    workspace.write(
+        "migrations/002_alter.sql",
+        "\
+ALTER POLICY tenant ON invoices USING (true);
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.tables[0].policies.len(), 1);
+    assert_eq!(
+        ir.tables[0].policies[0].using_expr,
+        Some(Predicate::Const(true))
+    );
+}

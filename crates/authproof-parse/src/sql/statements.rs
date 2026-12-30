@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use authproof_ir::{QueryOp, RlsPolicy, SourceSpan};
+use authproof_ir::{Predicate, QueryOp, RlsPolicy, SourceSpan};
 use sqlparser::ast::{
+    AlterFunctionAction, AlterFunctionKind, AlterFunctionOperation, AlterPolicyOperation,
     AlterTableOperation, CreatePolicyCommand, CreatePolicyType, FunctionSecurity, ObjectName,
     Statement,
 };
@@ -19,7 +20,33 @@ use crate::ParseError;
 #[derive(Debug, Default)]
 pub(crate) struct SqlExtraction {
     pub tables: Vec<TableDelta>,
-    pub security_definer_functions: Vec<String>,
+    pub function_changes: Vec<FunctionChange>,
+}
+
+/// Ordered changes to a function's `SECURITY DEFINER` status.
+#[derive(Debug)]
+pub(crate) enum FunctionChange {
+    SetDefiner { name: String, definer: bool },
+    Rename { from: String, to: String },
+}
+
+/// Ordered changes to policies on one table.
+#[derive(Debug)]
+pub(crate) enum PolicyChange {
+    Upsert(RlsPolicy),
+    Remove {
+        name: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Alter {
+        name: String,
+        using_expr: Option<Predicate>,
+        with_check_expr: Option<Predicate>,
+        span: SourceSpan,
+    },
 }
 
 /// A table's changes from one SQL file; `None` means the file did not touch
@@ -30,7 +57,7 @@ pub(crate) struct TableDelta {
     pub columns: Vec<String>,
     pub rls_enabled: Option<bool>,
     pub rls_forced: Option<bool>,
-    pub policies: Vec<RlsPolicy>,
+    pub policy_changes: Vec<PolicyChange>,
     pub span: SourceSpan,
 }
 
@@ -38,7 +65,7 @@ pub(crate) struct TableDelta {
 pub(crate) fn extract_file(path: &Path, source: &str) -> Result<SqlExtraction, ParseError> {
     let dialect = PostgreSqlDialect {};
     let mut tables: BTreeMap<String, TableDelta> = BTreeMap::new();
-    let mut security_definer_functions = Vec::new();
+    let mut function_changes = Vec::new();
     for chunk in split_statements(source) {
         let statements =
             Parser::parse_sql(&dialect, chunk.text).map_err(|error| ParseError::Sql {
@@ -47,18 +74,12 @@ pub(crate) fn extract_file(path: &Path, source: &str) -> Result<SqlExtraction, P
                 message: error.to_string(),
             })?;
         for statement in statements {
-            apply_statement(
-                &statement,
-                &chunk,
-                path,
-                &mut tables,
-                &mut security_definer_functions,
-            );
+            apply_statement(&statement, &chunk, path, &mut tables, &mut function_changes);
         }
     }
     Ok(SqlExtraction {
         tables: tables.into_values().collect(),
-        security_definer_functions,
+        function_changes,
     })
 }
 
@@ -67,78 +88,207 @@ fn apply_statement(
     chunk: &SqlChunk<'_>,
     path: &Path,
     tables: &mut BTreeMap<String, TableDelta>,
-    security_definer_functions: &mut Vec<String>,
+    function_changes: &mut Vec<FunctionChange>,
 ) {
     match statement {
-        Statement::CreateTable(create) => {
-            let Some(name) = object_name_last(&create.name) else {
-                return;
-            };
-            let table = ensure_table(tables, &name, chunk_span(chunk, path));
-            for column in &create.columns {
-                if !table.columns.contains(&column.name.value) {
-                    table.columns.push(column.name.value.clone());
+        Statement::CreateTable(create) => apply_create_table(create, chunk, path, tables),
+        Statement::AlterTable(alter) => apply_alter_table(alter, chunk, path, tables),
+        Statement::CreatePolicy(policy) => apply_create_policy(policy, chunk, path, tables),
+        Statement::AlterPolicy(alter) => apply_alter_policy(alter, chunk, path, tables),
+        Statement::DropPolicy(policy) => apply_drop_policy(policy, chunk, path, tables),
+        Statement::CreateFunction(function) => {
+            apply_create_function(function, function_changes);
+        }
+        Statement::AlterFunction(alter) => apply_alter_function(alter, function_changes),
+        Statement::DropFunction(drop_function) => {
+            for desc in &drop_function.func_desc {
+                if let Some(name) = object_name_last(&desc.name) {
+                    function_changes.push(FunctionChange::SetDefiner {
+                        name,
+                        definer: false,
+                    });
                 }
             }
         }
-        Statement::AlterTable(alter) => {
-            let Some(name) = object_name_last(&alter.name) else {
-                return;
-            };
-            let table = ensure_table(tables, &name, chunk_span(chunk, path));
-            for operation in &alter.operations {
-                match operation {
-                    AlterTableOperation::EnableRowLevelSecurity => {
-                        table.rls_enabled = Some(true);
-                    }
-                    AlterTableOperation::ForceRowLevelSecurity => {
-                        table.rls_forced = Some(true);
-                    }
-                    AlterTableOperation::DisableRowLevelSecurity => {
-                        table.rls_enabled = Some(false);
-                    }
-                    AlterTableOperation::NoForceRowLevelSecurity => {
-                        table.rls_forced = Some(false);
-                    }
-                    _ => {}
-                }
-            }
+        _ => {}
+    }
+}
+
+fn apply_create_table(
+    create: &sqlparser::ast::CreateTable,
+    chunk: &SqlChunk<'_>,
+    path: &Path,
+    tables: &mut BTreeMap<String, TableDelta>,
+) {
+    let Some(name) = object_name_last(&create.name) else {
+        return;
+    };
+    let table = ensure_table(tables, &name, chunk_span(chunk, path));
+    for column in &create.columns {
+        if !table.columns.contains(&column.name.value) {
+            table.columns.push(column.name.value.clone());
         }
-        Statement::CreatePolicy(policy) => {
-            let Some(table_name) = object_name_last(&policy.table_name) else {
-                return;
-            };
-            let command = match policy.command {
-                None | Some(CreatePolicyCommand::All) => QueryOp::All,
-                Some(CreatePolicyCommand::Select) => QueryOp::Select,
-                Some(CreatePolicyCommand::Insert) => QueryOp::Insert,
-                Some(CreatePolicyCommand::Update) => QueryOp::Update,
-                Some(CreatePolicyCommand::Delete) => QueryOp::Delete,
-            };
-            let using_expr = policy
-                .using
-                .as_ref()
-                .map(|expr| lower_sql_predicate(expr, &table_name));
-            let with_check_expr = policy
-                .with_check
-                .as_ref()
-                .map(|expr| lower_sql_predicate(expr, &table_name));
-            let is_permissive = !matches!(policy.policy_type, Some(CreatePolicyType::Restrictive));
-            let table = ensure_table(tables, &table_name, chunk_span(chunk, path));
-            table.policies.push(RlsPolicy {
-                name: policy.name.value.clone(),
-                table: table_name,
-                command,
-                using_expr,
-                with_check_expr,
-                is_permissive,
-                span: chunk_span(chunk, path),
+    }
+}
+
+fn apply_alter_table(
+    alter: &sqlparser::ast::AlterTable,
+    chunk: &SqlChunk<'_>,
+    path: &Path,
+    tables: &mut BTreeMap<String, TableDelta>,
+) {
+    let Some(name) = object_name_last(&alter.name) else {
+        return;
+    };
+    let table = ensure_table(tables, &name, chunk_span(chunk, path));
+    for operation in &alter.operations {
+        match operation {
+            AlterTableOperation::EnableRowLevelSecurity => table.rls_enabled = Some(true),
+            AlterTableOperation::ForceRowLevelSecurity => table.rls_forced = Some(true),
+            AlterTableOperation::DisableRowLevelSecurity => table.rls_enabled = Some(false),
+            AlterTableOperation::NoForceRowLevelSecurity => table.rls_forced = Some(false),
+            _ => {}
+        }
+    }
+}
+
+fn apply_create_policy(
+    policy: &sqlparser::ast::CreatePolicy,
+    chunk: &SqlChunk<'_>,
+    path: &Path,
+    tables: &mut BTreeMap<String, TableDelta>,
+) {
+    let Some(table_name) = object_name_last(&policy.table_name) else {
+        return;
+    };
+    let command = match policy.command {
+        None | Some(CreatePolicyCommand::All) => QueryOp::All,
+        Some(CreatePolicyCommand::Select) => QueryOp::Select,
+        Some(CreatePolicyCommand::Insert) => QueryOp::Insert,
+        Some(CreatePolicyCommand::Update) => QueryOp::Update,
+        Some(CreatePolicyCommand::Delete) => QueryOp::Delete,
+    };
+    let using_expr = policy
+        .using
+        .as_ref()
+        .map(|expr| lower_sql_predicate(expr, &table_name));
+    let with_check_expr = policy
+        .with_check
+        .as_ref()
+        .map(|expr| lower_sql_predicate(expr, &table_name));
+    let is_permissive = !matches!(policy.policy_type, Some(CreatePolicyType::Restrictive));
+    let span = chunk_span(chunk, path);
+    let table = ensure_table(tables, &table_name, span.clone());
+    table.policy_changes.push(PolicyChange::Upsert(RlsPolicy {
+        name: policy.name.value.clone(),
+        table: table_name,
+        command,
+        using_expr,
+        with_check_expr,
+        is_permissive,
+        span,
+    }));
+}
+
+fn apply_alter_policy(
+    alter: &sqlparser::ast::AlterPolicy,
+    chunk: &SqlChunk<'_>,
+    path: &Path,
+    tables: &mut BTreeMap<String, TableDelta>,
+) {
+    let Some(table_name) = object_name_last(&alter.table_name) else {
+        return;
+    };
+    let span = chunk_span(chunk, path);
+    let table = ensure_table(tables, &table_name, span.clone());
+    match &alter.operation {
+        AlterPolicyOperation::Rename { new_name } => {
+            table.policy_changes.push(PolicyChange::Rename {
+                from: alter.name.value.clone(),
+                to: new_name.value.clone(),
             });
         }
-        Statement::CreateFunction(function) => {
-            if matches!(function.security, Some(FunctionSecurity::Definer)) {
-                if let Some(name) = object_name_last(&function.name) {
-                    security_definer_functions.push(name);
+        AlterPolicyOperation::Apply {
+            using, with_check, ..
+        } => {
+            let using_expr = using
+                .as_ref()
+                .map(|expr| lower_sql_predicate(expr, &table_name));
+            let with_check_expr = with_check
+                .as_ref()
+                .map(|expr| lower_sql_predicate(expr, &table_name));
+            table.policy_changes.push(PolicyChange::Alter {
+                name: alter.name.value.clone(),
+                using_expr,
+                with_check_expr,
+                span,
+            });
+        }
+    }
+}
+
+fn apply_drop_policy(
+    policy: &sqlparser::ast::DropPolicy,
+    chunk: &SqlChunk<'_>,
+    path: &Path,
+    tables: &mut BTreeMap<String, TableDelta>,
+) {
+    let Some(table_name) = object_name_last(&policy.table_name) else {
+        return;
+    };
+    let table = ensure_table(tables, &table_name, chunk_span(chunk, path));
+    table.policy_changes.push(PolicyChange::Remove {
+        name: policy.name.value.clone(),
+    });
+}
+
+fn apply_create_function(
+    function: &sqlparser::ast::CreateFunction,
+    function_changes: &mut Vec<FunctionChange>,
+) {
+    let Some(name) = object_name_last(&function.name) else {
+        return;
+    };
+    if matches!(function.security, Some(FunctionSecurity::Definer)) {
+        function_changes.push(FunctionChange::SetDefiner {
+            name,
+            definer: true,
+        });
+    } else if function.or_replace
+        || function.or_alter
+        || matches!(function.security, Some(FunctionSecurity::Invoker))
+    {
+        function_changes.push(FunctionChange::SetDefiner {
+            name,
+            definer: false,
+        });
+    }
+}
+
+fn apply_alter_function(
+    alter: &sqlparser::ast::AlterFunction,
+    function_changes: &mut Vec<FunctionChange>,
+) {
+    if !matches!(alter.kind, AlterFunctionKind::Function) {
+        return;
+    }
+    let Some(name) = object_name_last(&alter.function.name) else {
+        return;
+    };
+    match &alter.operation {
+        AlterFunctionOperation::RenameTo { new_name } => {
+            function_changes.push(FunctionChange::Rename {
+                from: name,
+                to: new_name.value.clone(),
+            });
+        }
+        AlterFunctionOperation::Actions { actions, .. } => {
+            for action in actions {
+                if let AlterFunctionAction::Security { security, .. } = action {
+                    function_changes.push(FunctionChange::SetDefiner {
+                        name: name.clone(),
+                        definer: matches!(security, FunctionSecurity::Definer),
+                    });
                 }
             }
         }
@@ -158,7 +308,7 @@ fn ensure_table<'a>(
             columns: Vec::new(),
             rls_enabled: None,
             rls_forced: None,
-            policies: Vec::new(),
+            policy_changes: Vec::new(),
             span,
         })
 }

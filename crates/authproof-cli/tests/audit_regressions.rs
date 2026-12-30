@@ -828,3 +828,80 @@ tenant_tables:
     let (_, outcome) = verify(&app, schema, policy);
     assert_violation(&outcome, "tenant-isolation");
 }
+
+#[test]
+fn alter_policy_permissive_loosening_is_detected() {
+    let app = app_source(
+        "",
+        "\
+@app.get(\"/api/notes/{note_id}\")
+def get_note(
+    note_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    db.execute(
+        text(\"SELECT set_config('app.tenant_id', :tenant_id, true)\"),
+        {\"tenant_id\": str(user.org_id)},
+    )
+    return db.execute(
+        select(Note).where(Note.id == note_id)
+    ).scalar_one_or_none()
+",
+    );
+    let schema = "\
+CREATE TABLE notes (
+    id SERIAL PRIMARY KEY,
+    org_id INTEGER NOT NULL,
+    owner_id INTEGER NOT NULL,
+    body TEXT NOT NULL
+);
+
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY notes_tenant_isolation ON notes
+    USING (org_id = current_setting('app.tenant_id')::int)
+    WITH CHECK (org_id = current_setting('app.tenant_id')::int);
+
+ALTER POLICY notes_tenant_isolation ON notes
+    USING (true) WITH CHECK (true);
+";
+    let (_, outcome) = verify(&app, schema, BASE_POLICY);
+    assert!(
+        matches!(
+            &outcome,
+            VerificationOutcome::ProvenViolation { rule_id, .. }
+                if rule_id == "tenant-isolation" || rule_id == "rls-permissive"
+        ),
+        "expected tenant-isolation or rls-permissive violation, got {outcome:?}"
+    );
+}
+
+#[test]
+fn alter_function_security_definer_is_unmodeled() {
+    let app = app_source(
+        "",
+        "\
+@app.get(\"/api/invoices\")
+def get_invoices(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    _ = func.bump()
+    return db.execute(select(Invoice).where(Invoice.org_id == user.org_id)).all()
+",
+    );
+    let schema = format!(
+        "{BASE_SCHEMA}\
+CREATE FUNCTION bump() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;
+ALTER FUNCTION bump() SECURITY DEFINER;
+"
+    );
+    let (workspace, outcome) = verify(&app, &schema, BASE_POLICY);
+    assert_eq!(workspace.security_definer_functions, vec!["bump"]);
+    assert_not_proven_safe(&outcome);
+    assert_unmodeled_contains(
+        &outcome,
+        "references SECURITY DEFINER function 'bump' which may bypass RLS",
+    );
+}

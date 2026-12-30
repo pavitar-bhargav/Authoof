@@ -47,7 +47,7 @@
   Proven Safe (UNSAT): 1 | Violations (SAT): 0 | Unmodeled: 0 | Time: 40ms
   ```
   exit 0. Expected: `ProvenViolation` (`tenant-isolation`) because `tenant_id` is unfiltered.
-- Status: [FIXED] — added custom tenant/owner column mapping that only aliases the configured columns to the base symbols and uses collision-free symbols for unrelated columns; regression test `custom_tenant_column_does_not_conflate_unrelated_org_id_filter` (CLI); full gate passed.
+- Status: [FIXED] (commit `d6abfe7`) — added custom tenant/owner column mapping that only aliases the configured columns to the base symbols and uses collision-free symbols for unrelated columns; regression test `custom_tenant_column_does_not_conflate_unrelated_org_id_filter` (CLI); full gate passed.
 
 #### HIGH-04 — `ALTER POLICY` / `DROP POLICY` silently ignored, causing stale-policy false safe
 - Location: `crates/authproof-parse/src/sql/statements.rs:107-145` (`_ => {}` catch-all); `crates/authproof-parse/src/lib.rs:357-381` (`merge_table` only extends policies)
@@ -57,13 +57,13 @@
   Proven Safe (UNSAT): 1 | Violations (SAT): 0 | Unmodeled: 0 | Time: 5ms
   ```
   exit 0. Expected: `ProvenViolation` (`rls-permissive` and/or `tenant-isolation`).
-- Status: [OPEN]
+- Status: [FIXED] — ordered policy deltas (`Upsert`/`Remove`/`Rename`/`Alter`) applied across migration files; `ALTER POLICY` updates using/with-check predicates and `DROP POLICY` removes the policy. Regression tests: `alter_policy_permissive_loosening_is_detected` (CLI), `alter_policy_apply_updates_existing_policy`, `alter_policy_rename_updates_policy_name`, `drop_policy_removes_policy`, `duplicate_create_policy_replaces_same_name`, `alter_policy_applies_across_migration_files` (parse); full gate passed.
 
 #### HIGH-05 — `ALTER FUNCTION` / `DROP FUNCTION` and duplicate policy names mishandled
 - Location: `crates/authproof-parse/src/sql/statements.rs:107-145`; `crates/authproof-parse/src/sql/statements.rs:121-136`
 - Failure mode: (a) `ALTER FUNCTION ... SECURITY DEFINER` is ignored so a function becoming `SECURITY DEFINER` is not flagged `Unmodeled`; `ALTER FUNCTION ... SECURITY INVOKER` after `CREATE FUNCTION ... SECURITY DEFINER` leaves a stale detection (conservative false Unmodeled, but semantics wrong); `DROP FUNCTION` leaves stale detector; (b) `CREATE POLICY` with an existing policy name on the same table should replace per PostgreSQL semantics but the parser accumulates duplicates (`Accumulator::merge_table` extends), making policy conjunctions/disjunctions stale.
-- Reproduction: source inspection of sqlparser 0.64 AST and `statements.rs`; regression tests to be added.
-- Status: [OPEN]
+- Reproduction: source inspection of sqlparser 0.64 AST and `statements.rs`.
+- Status: [FIXED] — `CREATE/ALTER/DROP FUNCTION` security-definer deltas (`SetDefiner`, `Rename`) applied sequentially across files; duplicate `CREATE POLICY` replaces same-name policy in place. Regression tests: `alter_function_security_definer_is_unmodeled` (CLI), `alter_and_drop_function_update_security_definer_state`, `alter_function_rename_preserves_security_definer`, `duplicate_create_policy_replaces_same_name` (parse); full gate passed.
 
 ### MEDIUM
 

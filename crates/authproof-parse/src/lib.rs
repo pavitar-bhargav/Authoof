@@ -10,7 +10,7 @@ mod discover;
 mod python;
 mod sql;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -23,7 +23,7 @@ pub use discover::{
     DiscoveredRoute, DiscoveredTable, ProjectDiscovery, TableSource, discover_project,
 };
 
-use crate::sql::{SqlExtraction, TableDelta};
+use crate::sql::{FunctionChange, PolicyChange, SqlExtraction, TableDelta};
 
 /// Options controlling workspace discovery.
 #[derive(Debug, Clone)]
@@ -308,7 +308,7 @@ struct FileExtraction {
     endpoints: Vec<python::ExtractedEndpoint>,
     router_notes: Vec<String>,
     tables: Vec<TableDelta>,
-    security_definer_functions: Vec<String>,
+    function_changes: Vec<FunctionChange>,
 }
 
 fn extract_file(file: &SourceFile, policy: &PolicySpec) -> Result<FileExtraction, ParseError> {
@@ -328,11 +328,11 @@ fn extract_file(file: &SourceFile, policy: &PolicySpec) -> Result<FileExtraction
         SourceKind::Sql => {
             let SqlExtraction {
                 tables,
-                security_definer_functions,
+                function_changes,
             } = sql::extract_file(&file.relative, &source)?;
             Ok(FileExtraction {
                 tables,
-                security_definer_functions,
+                function_changes,
                 ..FileExtraction::default()
             })
         }
@@ -344,7 +344,7 @@ struct Accumulator {
     endpoints: Vec<python::ExtractedEndpoint>,
     router_notes: Vec<String>,
     tables: BTreeMap<String, TableSchema>,
-    security_definer_functions: Vec<String>,
+    security_definer_functions: BTreeSet<String>,
 }
 
 impl Accumulator {
@@ -354,37 +354,62 @@ impl Accumulator {
         for table in extraction.tables {
             self.merge_table(table);
         }
-        self.security_definer_functions
-            .extend(extraction.security_definer_functions);
+        for change in extraction.function_changes {
+            self.apply_function_change(change);
+        }
+    }
+
+    fn apply_function_change(&mut self, change: FunctionChange) {
+        match change {
+            FunctionChange::SetDefiner { name, definer } => {
+                if definer {
+                    self.security_definer_functions.insert(name);
+                } else {
+                    self.security_definer_functions.remove(&name);
+                }
+            }
+            FunctionChange::Rename { from, to } => {
+                if self.security_definer_functions.remove(&from) {
+                    self.security_definer_functions.insert(to);
+                }
+            }
+        }
     }
 
     fn merge_table(&mut self, delta: TableDelta) {
-        if let Some(existing) = self.tables.get_mut(&delta.name) {
-            for column in delta.columns {
-                if !existing.columns.contains(&column) {
-                    existing.columns.push(column);
-                }
+        let TableDelta {
+            name,
+            columns,
+            rls_enabled,
+            rls_forced,
+            policy_changes,
+            span,
+        } = delta;
+        let existing = self
+            .tables
+            .entry(name.clone())
+            .or_insert_with(|| TableSchema {
+                name,
+                columns: Vec::new(),
+                rls_enabled: false,
+                rls_forced: false,
+                policies: Vec::new(),
+                span,
+            });
+        for column in columns {
+            if !existing.columns.contains(&column) {
+                existing.columns.push(column);
             }
-            if let Some(enabled) = delta.rls_enabled {
-                existing.rls_enabled = enabled;
-            }
-            if let Some(forced) = delta.rls_forced {
-                existing.rls_forced = forced;
-            }
-            existing.policies.extend(delta.policies);
-            return;
         }
-        self.tables.insert(
-            delta.name.clone(),
-            TableSchema {
-                name: delta.name,
-                columns: delta.columns,
-                rls_enabled: delta.rls_enabled.unwrap_or(false),
-                rls_forced: delta.rls_forced.unwrap_or(false),
-                policies: delta.policies,
-                span: delta.span,
-            },
-        );
+        if let Some(enabled) = rls_enabled {
+            existing.rls_enabled = enabled;
+        }
+        if let Some(forced) = rls_forced {
+            existing.rls_forced = forced;
+        }
+        for change in policy_changes {
+            apply_policy_change(existing, change);
+        }
     }
 
     fn finish(mut self) -> WorkspaceIr {
@@ -418,12 +443,50 @@ impl Accumulator {
                 .then(left.span.column.cmp(&right.span.column))
                 .then(left.id.cmp(&right.id))
         });
-        self.security_definer_functions.sort();
-        self.security_definer_functions.dedup();
         WorkspaceIr {
             endpoints,
             tables: self.tables.into_values().collect(),
-            security_definer_functions: self.security_definer_functions,
+            security_definer_functions: self.security_definer_functions.into_iter().collect(),
+        }
+    }
+}
+
+fn apply_policy_change(table: &mut TableSchema, change: PolicyChange) {
+    match change {
+        PolicyChange::Upsert(policy) => {
+            if let Some(existing) = table
+                .policies
+                .iter_mut()
+                .find(|existing| existing.name == policy.name)
+            {
+                *existing = policy;
+            } else {
+                table.policies.push(policy);
+            }
+        }
+        PolicyChange::Remove { name } => {
+            table.policies.retain(|policy| policy.name != name);
+        }
+        PolicyChange::Rename { from, to } => {
+            if let Some(policy) = table.policies.iter_mut().find(|policy| policy.name == from) {
+                policy.name = to;
+            }
+        }
+        PolicyChange::Alter {
+            name,
+            using_expr,
+            with_check_expr,
+            span,
+        } => {
+            if let Some(policy) = table.policies.iter_mut().find(|policy| policy.name == name) {
+                if let Some(expr) = using_expr {
+                    policy.using_expr = Some(expr);
+                }
+                if let Some(expr) = with_check_expr {
+                    policy.with_check_expr = Some(expr);
+                }
+                policy.span = span;
+            }
         }
     }
 }
