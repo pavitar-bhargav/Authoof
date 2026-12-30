@@ -255,7 +255,10 @@ fn decorator_methods(
     ctx: &ModuleCtx<'_>,
 ) -> Option<Vec<HttpMethod>> {
     if attribute == "api_route" {
-        let methods_node = ast::keyword_value(call, "methods", ctx.source)?;
+        let Some(methods_node) = ast::keyword_value(call, "methods", ctx.source) else {
+            // FastAPI defaults `api_route` without `methods` to GET.
+            return Some(vec![HttpMethod::Get]);
+        };
         let names = ast::string_sequence(methods_node, ctx.source);
         let methods: Vec<HttpMethod> = names.iter().filter_map(|name| parse_method(name)).collect();
         if methods.is_empty() {

@@ -743,3 +743,26 @@ CREATE FUNCTION alpha_fn() RETURNS integer LANGUAGE sql SECURITY DEFINER AS $$ S
         assert_eq!(serde_json::to_string(&rerun).unwrap(), baseline);
     }
 }
+
+#[test]
+fn api_route_without_methods_defaults_to_get() {
+    let workspace = Workspace::new("api-route-default-methods");
+    workspace.write(
+        "app.py",
+        "\
+from fastapi import Depends, FastAPI
+
+app = FastAPI()
+
+@app.api_route(\"/invoices/{invoice_id}\")
+def get_invoice(invoice_id: int, user=Depends(get_current_user)):
+    return {}
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.endpoints.len(), 1);
+    let endpoint = &ir.endpoints[0];
+    assert_eq!(endpoint.id, "GET /invoices/{invoice_id}");
+    assert_eq!(endpoint.method, HttpMethod::Get);
+    assert_eq!(endpoint.path, "/invoices/{invoice_id}");
+}

@@ -710,3 +710,21 @@ def get_invoices(
         "references SECURITY DEFINER function 'bypass_tenant' which may bypass RLS",
     );
 }
+
+#[test]
+fn api_route_without_methods_is_modeled_as_get_and_checks_tenant_isolation() {
+    let app = app_source(
+        "",
+        "\
+@app.api_route(\"/api/invoices\")
+def get_invoices(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return db.execute(select(Invoice)).all()
+",
+    );
+    let (workspace, outcome) = verify(&app, BASE_SCHEMA, BASE_POLICY);
+    assert_eq!(workspace.endpoints[0].id, "GET /api/invoices");
+    assert_violation(&outcome, "tenant-isolation");
+}
