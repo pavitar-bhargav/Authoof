@@ -63,7 +63,7 @@ pub struct CheckArgs {
     /// Project root to verify.
     #[arg(default_value = ".")]
     pub path: PathBuf,
-    /// Policy file to load (default: `<PATH>/authoof.yaml`).
+    /// Policy file to load (relative paths resolve against the current directory; default: `<PATH>/authoof.yaml`).
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
     /// Output format.
@@ -98,7 +98,7 @@ pub struct BaselineArgs {
     /// Project root to verify.
     #[arg(default_value = ".")]
     pub path: PathBuf,
-    /// Policy file to load (default: `<PATH>/authoof.yaml`).
+    /// Policy file to load (relative paths resolve against the current directory; default: `<PATH>/authoof.yaml`).
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
 }
@@ -112,7 +112,7 @@ pub struct ReportArgs {
     /// Destination path for the self-contained HTML report.
     #[arg(long, value_name = "FILE")]
     pub out: PathBuf,
-    /// Policy file to load (default: `<PATH>/authoof.yaml`).
+    /// Policy file to load (relative paths resolve against the current directory; default: `<PATH>/authoof.yaml`).
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
     /// Per-query Z3 timeout in milliseconds.
@@ -137,7 +137,7 @@ pub struct ProveArgs {
     /// Project root to verify.
     #[arg(default_value = ".")]
     pub path: PathBuf,
-    /// Policy file to load (default: `<PATH>/authoof.yaml`).
+    /// Policy file to load (relative paths resolve against the current directory; default: `<PATH>/authoof.yaml`).
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
     /// Ed25519 private key used to sign the proof bundle.
@@ -167,7 +167,7 @@ pub struct McpArgs {
     /// Project root to verify.
     #[arg(long, default_value = ".")]
     pub root: PathBuf,
-    /// Policy file to load (default: `<ROOT>/authoof.yaml`).
+    /// Policy file to load (relative paths resolve against the current directory; default: `<ROOT>/authoof.yaml`).
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
     /// Per-query Z3 timeout in milliseconds.

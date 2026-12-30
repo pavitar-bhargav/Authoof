@@ -35,7 +35,7 @@ jobs:
         os: [ubuntu-latest, macos-15-intel]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Z3 (Linux)
         if: runner.os == 'Linux'
@@ -55,10 +55,11 @@ jobs:
           archive="$RUNNER_TEMP/z3.zip"
           curl -fsSL -o "$archive" \
             "https://github.com/Z3Prover/z3/releases/download/z3-5.5.0/z3-5.5.0-${arch}-osx-13.3.zip"
-          if [ "$arch" = "x64" ]; then
-            echo "20039fc7c6d9298da5deca1bee8d2f38a5ab820080fbaa9b3df02875f2c286f1  $archive" \
-              | shasum -a 256 -c -
-          fi
+          case "$arch" in
+            x64) expected="20039fc7c6d9298da5deca1bee8d2f38a5ab820080fbaa9b3df02875f2c286f1" ;;
+            arm64) expected="ee0afc8a316653cf3b81a6aeb715d69fe910b761465d2e9f0d8d42de2e6bc44b" ;;
+          esac
+          echo "$expected  $archive" | shasum -a 256 -c -
           dest="$RUNNER_TEMP/z3"
           rm -rf "$dest"
           mkdir -p "$dest"
@@ -73,11 +74,11 @@ jobs:
           "$z3_bin_dir/z3" --version
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check

@@ -62,7 +62,7 @@ cargo install --path crates/authproof-cli
 cargo install --git https://github.com/pavitar-bhargav/Authoof.git --bin authoof
 ```
 
-`authoof` discovers `<project>/authoof.yaml` by default. Repositories that still have the legacy `authproof.yaml` continue to work without changes unless `authoof.yaml` is also present.
+`authoof` discovers `<project>/authoof.yaml` by default. Repositories that still have the legacy `authproof.yaml` continue to work without changes unless `authoof.yaml` is also present. An explicit `--config` path is resolved relative to the current working directory.
 
 A policy names the roles, tenant tables, and route requirements to verify:
 
@@ -139,13 +139,16 @@ For Cursor, place the same object in `.cursor/mcp.json`.
 
 `authoof prove` runs verification and signs the verdict report with Ed25519. `verify-bundle` checks the signature and report offline against the trusted public key. `prove` records the git commit SHA and whether the working tree was dirty; `verify-bundle` rejects bundles produced from a dirty tree so a clean proof identifies an exact commit. Commit your changes and re-run `prove` before distributing a bundle.
 
+Store signing keys outside the repository so generating or writing them does not dirty the working tree; never commit a private key.
+
 ```sh
-authoof keygen --out-private authoof.key --out-public authoof.pub
-authoof prove . --key authoof.key --out compliance.authoof.json
-authoof verify-bundle compliance.authoof.json --public-key authoof.pub
+mkdir -p "$HOME/.authoof"
+authoof keygen --out-private "$HOME/.authoof/authoof.key" --out-public "$HOME/.authoof/authoof.pub"
+authoof prove . --key "$HOME/.authoof/authoof.key" --out "$HOME/.authoof/compliance.authoof.json"
+authoof verify-bundle "$HOME/.authoof/compliance.authoof.json" --public-key "$HOME/.authoof/authoof.pub"
 ```
 
-The bundle records the commit SHA, git dirty flag, policy SHA-256, per-endpoint verdicts, SMT-LIB2 script hashes, and summary counts. `verify-bundle` rejects bundles from a dirty working tree, bundles containing proven violations, and any tampered payload or signature; unmodeled endpoints are recorded in the bundle summary.
+`prove` requires at least one discovered endpoint and refuses to sign an empty report. The bundle records the commit SHA, git dirty flag, policy SHA-256, per-endpoint verdicts, SMT-LIB2 script hashes, and summary counts. `verify-bundle` rejects bundles from a dirty working tree, bundles containing proven violations, bundles with no endpoint verdicts, and any tampered payload or signature; unmodeled endpoints are recorded in the bundle summary.
 
 ## What Authoof proves vs. what it does not prove
 
