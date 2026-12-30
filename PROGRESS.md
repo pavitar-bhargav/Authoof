@@ -83,13 +83,13 @@
 - Location: `README.md:140`; `crates/authproof-cli/src/commands.rs` (`run_prove` / `run_verify_bundle`); `crates/authproof-cli/tests/proof_bundles.rs:231-250`
 - Failure mode: docs drift: `prove` succeeds on a dirty tree and records `git.dirty=true`; `verify-bundle` rejects dirty bundles. Existing test locks this contract, so the accurate fix is documentation.
 - Reproduction: read README + existing test; live run in Phase 5.
-- Status: [OPEN]
+- Status: [FIXED] — README now states `prove` records commit SHA and dirty flag while `verify-bundle` rejects dirty-tree bundles, documents that bundles with proven violations are rejected while unmodeled endpoints are recorded, and documents cross-file router mounting as conservatively `Unmodeled`. Existing `verify_bundle_rejects_dirty_repository_proof` locks the behavior; full gate passed.
 
 #### MED-04 — `init` ignores existing legacy `authproof.yaml`
 - Location: `crates/authproof-cli/src/init.rs:16-22`
 - Failure mode: if only legacy `authproof.yaml` exists, `authoof init` creates `authoof.yaml` (allowed, but `init` reports "drafted new config" and shadows the legacy file; user may unknowingly overwrite effective policy precedence). Also `--force` behavior with legacy config unclear. Fix to refuse unless `--force` when either config exists.
-- Reproduction: source inspection; CLI test to be added.
-- Status: [OPEN]
+- Reproduction: source inspection.
+- Status: [FIXED] — `init` now refuses when either `authoof.yaml` or legacy `authproof.yaml` exists unless `--force` is passed, naming the existing file. Regression test `init_refuses_to_overwrite_legacy_authproof_yaml` (CLI); full gate passed.
 
 ### LOW
 

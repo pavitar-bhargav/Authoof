@@ -16,8 +16,13 @@ use crate::rules::{format_guards, method_str};
 pub fn run(root: &Path, force: bool) -> Result<u8, CliError> {
     validate_root(root)?;
     let config_path = root.join("authoof.yaml");
-    if config_path.exists() && !force {
-        return Err(CliError::ConfigExists { path: config_path });
+    if !force {
+        for name in ["authoof.yaml", "authproof.yaml"] {
+            let existing = root.join(name);
+            if existing.exists() {
+                return Err(CliError::ConfigExists { path: existing });
+            }
+        }
     }
 
     let discovery = discover_project(root)?;

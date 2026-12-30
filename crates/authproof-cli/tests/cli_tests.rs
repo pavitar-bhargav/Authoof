@@ -70,6 +70,27 @@ fn init_drafts_valid_commented_policy_and_refuses_overwrite() {
 }
 
 #[test]
+fn init_refuses_to_overwrite_legacy_authproof_yaml() {
+    let temp = tempdir().unwrap();
+    copy_corpus_source(temp.path(), VULN_FIXTURE);
+    let legacy = temp.path().join("authproof.yaml");
+    fs::write(&legacy, "legacy: true\n").unwrap();
+
+    let refused = run(authoof().arg("init").arg(temp.path()));
+    assert_eq!(code(&refused), 2);
+    let error = stderr(&refused);
+    assert!(error.contains("authproof.yaml"), "stderr: {error}");
+    assert!(error.contains("--force"), "stderr: {error}");
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), "legacy: true\n");
+    assert!(!temp.path().join("authoof.yaml").exists());
+
+    let forced = run(authoof().arg("init").arg(temp.path()).arg("--force"));
+    assert_eq!(code(&forced), 0, "stderr: {}", stderr(&forced));
+    assert!(temp.path().join("authoof.yaml").exists());
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), "legacy: true\n");
+}
+
+#[test]
 fn check_exit_codes_and_human_diagnostics() {
     let safe = run(authoof().arg("check").arg(corpus_dir(SAFE_FIXTURE)));
     assert_eq!(code(&safe), 0, "stderr: {}", stderr(&safe));
