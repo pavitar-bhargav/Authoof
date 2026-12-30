@@ -109,7 +109,7 @@ fn create_temp_file(path: &Path, unix_mode: u32) -> io::Result<(File, PathBuf)> 
         let _ = unix_mode;
         match options.open(&candidate) {
             Ok(file) => return Ok((file, candidate)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }

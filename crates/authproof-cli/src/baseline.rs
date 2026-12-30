@@ -16,12 +16,14 @@ pub const BASELINE_FILE_NAME: &str = ".authoof-baseline.json";
 const BASELINE_VERSION: u32 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BaselineDocument {
     version: u32,
     fingerprints: Vec<BaselineEntry>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BaselineEntry {
     fingerprint: String,
     file: String,

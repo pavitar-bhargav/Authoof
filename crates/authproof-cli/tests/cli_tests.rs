@@ -616,3 +616,43 @@ fn config_defaults_to_authoof_yaml_with_legacy_fallback() {
     assert_eq!(code(&chosen), 0, "stderr: {}", stderr(&chosen));
     assert!(stdout(&chosen).contains("Proven Safe (UNSAT): 1"));
 }
+
+#[test]
+fn baseline_rejects_unknown_fields() {
+    let temp = tempdir().unwrap();
+    copy_corpus_files(temp.path(), VULN_FIXTURE);
+    let baseline_path = temp.path().join(BASELINE_FILE);
+    fs::write(
+        &baseline_path,
+        r#"{"version":1,"fingerprints":[],"unexpected":true}"#,
+    )
+    .unwrap();
+    let output = run(authoof()
+        .arg("check")
+        .arg(temp.path())
+        .arg("--baseline")
+        .arg(&baseline_path));
+    assert_eq!(code(&output), 2);
+    assert!(
+        stderr(&output).contains("unknown field `unexpected`"),
+        "stderr: {}",
+        stderr(&output)
+    );
+
+    fs::write(
+        &baseline_path,
+        r#"{"version":1,"fingerprints":[{"fingerprint":"abc","file":"app.py","endpoint_id":"GET /x","rule_id":"tenant-isolation","extra":1}]}"#,
+    )
+    .unwrap();
+    let nested = run(authoof()
+        .arg("check")
+        .arg(temp.path())
+        .arg("--baseline")
+        .arg(&baseline_path));
+    assert_eq!(code(&nested), 2);
+    assert!(
+        stderr(&nested).contains("unknown field `extra`"),
+        "stderr: {}",
+        stderr(&nested)
+    );
+}
