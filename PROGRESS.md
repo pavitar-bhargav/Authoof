@@ -76,8 +76,8 @@
 #### MED-02 — MCP tools accept undeclared arguments despite `additionalProperties: false`
 - Location: `crates/authproof-cli/src/mcp/tools.rs:229-260, 474-488`
 - Failure mode: tool schemas advertise `additionalProperties: false`, but `tools::call` only checks required keys and ignores extra keys; clients get silent acceptance instead of JSON-RPC `-32602` Invalid params.
-- Reproduction: live MCP `tools/call` with extra argument; regression test to be added.
-- Status: [OPEN]
+- Reproduction: live MCP `tools/call` with extra argument.
+- Status: [FIXED] — each tool now rejects undeclared keys with `InvalidArguments` (JSON-RPC `-32602`) matching its published `additionalProperties: false` schema. Regression test `mcp_rejects_unknown_tool_arguments` (CLI MCP tests); full gate passed.
 
 #### MED-03 — README says `prove` requires clean worktree; implementation checks only at `verify-bundle`
 - Location: `README.md:140`; `crates/authproof-cli/src/commands.rs` (`run_prove` / `run_verify_bundle`); `crates/authproof-cli/tests/proof_bundles.rs:231-250`

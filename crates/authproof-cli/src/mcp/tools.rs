@@ -228,10 +228,22 @@ pub(super) fn descriptions() -> Value {
 /// Dispatch one `tools/call` request by tool name.
 pub(super) fn call(state: &ServerState, name: &str, arguments: &Value) -> Result<Value, ToolError> {
     match name {
-        "verify_workspace" => verify_workspace(state),
-        "verify_file" => verify_file(state, arguments),
-        "list_unmodeled" => list_unmodeled(state),
-        "generate_regression_test" => generate_regression_test(state, arguments),
+        "verify_workspace" => {
+            reject_unknown_keys(name, arguments, &[])?;
+            verify_workspace(state)
+        }
+        "verify_file" => {
+            reject_unknown_keys(name, arguments, &["path"])?;
+            verify_file(state, arguments)
+        }
+        "list_unmodeled" => {
+            reject_unknown_keys(name, arguments, &[])?;
+            list_unmodeled(state)
+        }
+        "generate_regression_test" => {
+            reject_unknown_keys(name, arguments, &["endpoint_id"])?;
+            generate_regression_test(state, arguments)
+        }
         other => Err(ToolError::InvalidArguments(format!(
             "unknown tool `{other}`"
         ))),
@@ -469,6 +481,22 @@ fn resolve_file_path(root: &Path, raw: &str) -> Result<PathBuf, ToolError> {
         ))
     })?;
     Ok(relative.to_path_buf())
+}
+
+fn reject_unknown_keys(tool: &str, arguments: &Value, allowed: &[&str]) -> Result<(), ToolError> {
+    let Some(object) = arguments.as_object() else {
+        return Err(ToolError::InvalidArguments(format!(
+            "arguments for `{tool}` must be an object"
+        )));
+    };
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ToolError::InvalidArguments(format!(
+                "unknown argument `{key}` for tool `{tool}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn require_string<'a>(arguments: &'a Value, field: &str) -> Result<&'a str, ToolError> {

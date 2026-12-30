@@ -375,3 +375,53 @@ fn mcp_lists_unmodeled_endpoints_and_validates_tool_arguments() {
     let stderr = client.finish();
     assert!(stderr.is_empty(), "unexpected MCP diagnostics: {stderr}");
 }
+
+#[test]
+fn mcp_rejects_unknown_tool_arguments() {
+    let mut client = McpClient::spawn(&corpus_dir(SAFE_FIXTURE));
+    client.initialize();
+
+    let cases = [
+        (
+            "verify_workspace",
+            json!({ "unexpected": true }),
+            "unexpected",
+        ),
+        (
+            "verify_file",
+            json!({ "path": "app.py", "extra": 1 }),
+            "extra",
+        ),
+        (
+            "list_unmodeled",
+            json!({ "unexpected": true }),
+            "unexpected",
+        ),
+        (
+            "generate_regression_test",
+            json!({ "endpoint_id": SAFE_ENDPOINT, "extra": 1 }),
+            "extra",
+        ),
+    ];
+    for (index, (tool, arguments, key)) in cases.iter().enumerate() {
+        let response = client.request(&json!({
+            "jsonrpc": "2.0",
+            "id": index + 3,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        }));
+        assert_eq!(
+            response["error"]["code"],
+            json!(-32602),
+            "tool `{tool}` accepted undeclared argument: {response}"
+        );
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("unknown argument") && message.contains(key),
+            "unexpected message for `{tool}`: {message}"
+        );
+    }
+
+    let stderr = client.finish();
+    assert!(stderr.is_empty(), "unexpected MCP diagnostics: {stderr}");
+}
