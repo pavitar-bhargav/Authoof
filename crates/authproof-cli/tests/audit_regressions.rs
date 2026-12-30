@@ -786,3 +786,45 @@ app.include_router(
     assert_not_proven_safe(&outcome);
     assert_unmodeled_contains(&outcome, "cross-file or dynamic router mounting");
 }
+
+#[test]
+fn custom_tenant_column_does_not_conflate_unrelated_org_id_filter() {
+    let app = app_source(
+        "",
+        "\
+@app.get(\"/api/invoices/{invoice_id}\")
+def get_invoice(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return db.execute(
+        select(Invoice).where(
+            Invoice.id == invoice_id,
+            Invoice.org_id == user.org_id,
+        )
+    ).all()
+",
+    );
+    let schema = "\
+CREATE TABLE invoices (
+    id SERIAL PRIMARY KEY,
+    tenant_id INTEGER NOT NULL,
+    org_id INTEGER NOT NULL,
+    owner_id INTEGER NOT NULL
+);
+";
+    let policy = "\
+version: 1
+roles:
+  - member
+  - admin
+tenant_tables:
+  - table: invoices
+    tenant_column: tenant_id
+    owner_column: owner_id
+    require_rls: false
+";
+    let (_, outcome) = verify(&app, schema, policy);
+    assert_violation(&outcome, "tenant-isolation");
+}

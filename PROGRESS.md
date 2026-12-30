@@ -37,7 +37,7 @@
 - Location: `crates/authproof-parse/src/python/routes.rs:190` (`includes.iter().find(...)` only first edge); `crates/authproof-parse/src/python/mod.rs` extracts each Python file in isolation
 - Failure mode: if a router is mounted more than once with different prefixes/guards, only the first mount is considered, silently omitting guards/prefixes for the others. If a router defined in `routers.py` is mounted in `main.py` via `app.include_router(imported_router, prefix=..., dependencies=...)`, the router is treated as un-mounted root, losing the prefix and guards -> route rules may not match and a protected endpoint can be ProvenSafe.
 - Reproduction: source inspection; regression tests to be added.
-- Status: [FIXED] — commit `5c7112c`; all repeated mounts resolved, unresolved/cross-file includes conservatively mark router-backed endpoints Unmodeled; regression tests `router_mounted_multiple_times_yields_each_mount`, `cross_file_router_include_marks_router_endpoints_unmodeled` (parse), `cross_file_router_cannot_be_proven_safe` (CLI); full gate passed.
+- Status: [FIXED] — commit `d7b4e02`; all repeated mounts resolved, unresolved/cross-file includes conservatively mark router-backed endpoints Unmodeled; regression tests `router_mounted_multiple_times_yields_each_mount`, `cross_file_router_include_marks_router_endpoints_unmodeled` (parse), `cross_file_router_cannot_be_proven_safe` (CLI); full gate passed.
 
 #### HIGH-03 — Custom `tenant_column`/`owner_column` is conflated with literal `org_id`/`owner_id`
 - Location: `crates/authproof-smt/src/expr.rs:299-331` (`field_expr`, `FieldRef::ResourceField`)
@@ -47,7 +47,7 @@
   Proven Safe (UNSAT): 1 | Violations (SAT): 0 | Unmodeled: 0 | Time: 40ms
   ```
   exit 0. Expected: `ProvenViolation` (`tenant-isolation`) because `tenant_id` is unfiltered.
-- Status: [IN PROGRESS]
+- Status: [FIXED] — added custom tenant/owner column mapping that only aliases the configured columns to the base symbols and uses collision-free symbols for unrelated columns; regression test `custom_tenant_column_does_not_conflate_unrelated_org_id_filter` (CLI); full gate passed.
 
 #### HIGH-04 — `ALTER POLICY` / `DROP POLICY` silently ignored, causing stale-policy false safe
 - Location: `crates/authproof-parse/src/sql/statements.rs:107-145` (`_ => {}` catch-all); `crates/authproof-parse/src/lib.rs:357-381` (`merge_table` only extends policies)
