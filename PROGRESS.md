@@ -70,8 +70,8 @@
 #### MED-01 — Key writer follows symlinks and writes before setting permissions
 - Location: `crates/authproof-cli/src/keys.rs:43-83`
 - Failure mode: `write_key` uses `OpenOptions::create(true).truncate(true)` without `O_NOFOLLOW`, then writes the private key payload before `set_permissions(0600)`. A pre-existing symlink at the key path can clobber an arbitrary file, and an existing file can be briefly readable with broader permissions. Fix with unique sibling temp file (`create_new`, mode set at creation) + atomic rename, and reject symlink target.
-- Reproduction: source inspection; regression test to be added.
-- Status: [OPEN]
+- Reproduction: source inspection; regression tests to be added.
+- Status: [FIXED] — `write_key` rejects symlink targets, writes to a unique sibling temp file created with `create_new` and the final permissions set before any key material is written, fsyncs, then atomically renames. Regression tests `keygen_rejects_symlink_targets`, `keygen_replaces_existing_key_with_owner_only_permissions` (CLI); full gate passed.
 
 #### MED-02 — MCP tools accept undeclared arguments despite `additionalProperties: false`
 - Location: `crates/authproof-cli/src/mcp/tools.rs:229-260, 474-488`

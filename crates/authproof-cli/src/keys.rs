@@ -1,8 +1,9 @@
 //! Minimal Ed25519 key generation, raw base64 encoding, signing, and verification.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -41,6 +42,7 @@ pub fn write_public_key(path: &Path, encoded: &str) -> Result<(), CliError> {
 }
 
 fn write_key(path: &Path, encoded: &str, unix_mode: u32) -> Result<(), CliError> {
+    reject_symlink(path)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|source| CliError::KeyWrite {
@@ -49,36 +51,92 @@ fn write_key(path: &Path, encoded: &str, unix_mode: u32) -> Result<(), CliError>
             })?;
         }
     }
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(unix_mode);
-    }
-    #[cfg(not(unix))]
-    let _ = unix_mode;
-    let mut file = options.open(path).map_err(|source| CliError::KeyWrite {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    file.write_all(encoded.as_bytes())
-        .and_then(|()| file.write_all(b"\n"))
-        .map_err(|source| CliError::KeyWrite {
+    let (mut file, temp_path) =
+        create_temp_file(path, unix_mode).map_err(|source| CliError::KeyWrite {
             path: path.to_path_buf(),
             source,
         })?;
+    let result = write_and_replace(&mut file, &temp_path, path, encoded, unix_mode);
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result.map_err(|source| CliError::KeyWrite {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn reject_symlink(path: &Path) -> Result<(), CliError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(CliError::KeyWrite {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to write a key through a symlink",
+            ),
+        }),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(CliError::KeyWrite {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn create_temp_file(path: &Path, unix_mode: u32) -> io::Result<(File, PathBuf)> {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("key");
+    for _ in 0..16 {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{name}.tmp.{}.{counter}", std::process::id()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(unix_mode);
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
+        match options.open(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique temporary key file",
+    ))
+}
+
+fn write_and_replace(
+    file: &mut File,
+    temp_path: &Path,
+    path: &Path,
+    encoded: &str,
+    unix_mode: u32,
+) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(unix_mode)).map_err(|source| {
-            CliError::KeyWrite {
-                path: path.to_path_buf(),
-                source,
-            }
-        })?;
+        file.set_permissions(fs::Permissions::from_mode(unix_mode))?;
     }
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+    file.write_all(encoded.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    fs::rename(temp_path, path)
 }
 
 /// Load and parse a raw base64 Ed25519 private key.

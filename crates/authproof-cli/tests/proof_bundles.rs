@@ -61,6 +61,73 @@ fn verify(bundle: &Path, public_key: &Path) -> std::process::Output {
         .arg(public_key))
 }
 
+#[cfg(unix)]
+#[test]
+fn keygen_rejects_symlink_targets() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempdir().unwrap();
+    let keys = temp.path().join("keys");
+    fs::create_dir_all(&keys).unwrap();
+    let target = temp.path().join("sentinel.txt");
+    fs::write(&target, "do not overwrite").unwrap();
+    let private = keys.join("private.key");
+    let public = keys.join("public.key");
+    symlink(&target, &private).unwrap();
+
+    let output = run(authoof()
+        .arg("keygen")
+        .arg("--out-private")
+        .arg(&private)
+        .arg("--out-public")
+        .arg(&public));
+    assert_eq!(code(&output), 2, "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("symlink"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "do not overwrite");
+    assert!(
+        fs::symlink_metadata(&private)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!public.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn keygen_replaces_existing_key_with_owner_only_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    let keys = temp.path().join("keys");
+    fs::create_dir_all(&keys).unwrap();
+    let private = keys.join("private.key");
+    let public = keys.join("public.key");
+    fs::write(&private, "stale key material").unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let output = run(authoof()
+        .arg("keygen")
+        .arg("--out-private")
+        .arg(&private)
+        .arg("--out-public")
+        .arg(&public));
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let mode = fs::metadata(&private).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "replaced private key must be mode 0600");
+    assert_ne!(fs::read_to_string(&private).unwrap(), "stale key material");
+    let mut entries: Vec<_> = fs::read_dir(&keys)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["private.key", "public.key"]);
+}
+
 #[test]
 fn keygen_prove_and_offline_verify_succeed() {
     let temp = tempdir().unwrap();
