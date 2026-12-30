@@ -94,26 +94,26 @@
 ### LOW
 
 #### LOW-01 — Baseline JSON accepts unknown fields
-- Location: `crates/authproof-cli/src/baseline.rs:19-32`
-- Failure mode: `BaselineDocument`/`BaselineEntry` lack `#[serde(deny_unknown_fields)]`, so typos in baseline files are silently ignored.
-- Status: [OPEN]
+- Location: `crates/authproof-cli/src/baseline.rs:18-31`
+- Failure mode: `BaselineDocument`/`BaselineEntry` lacked `#[serde(deny_unknown_fields)]`, so typos in baseline files were silently ignored.
+- Status: [FIXED] — added `#[serde(deny_unknown_fields)]` to both structs; regression test `baseline_rejects_unknown_fields` (CLI); full gate passed.
 
 #### LOW-02 — Violation fingerprint concatenation has no separators
 - Location: `crates/authproof-cli/src/baseline.rs` (`violation_fingerprint`)
-- Failure mode: concatenating normalized file + endpoint id + rule id without length prefix/separators allows theoretical ambiguity (`ab`+`c` vs `a`+`bc`). Fix with length-prefixed encoding if compatibility allows; otherwise document.
-- Status: [OPEN]
+- Failure mode: concatenating normalized file + endpoint id + rule id without length prefix/separators allows theoretical ambiguity (`ab`+`c` vs `a`+`bc`).
+- Status: [OPEN] — intentionally left unchanged for baseline compatibility: existing baselines and test `baseline_suppresses_debt_and_fails_on_new_violations` lock the `sha256(file + endpoint_id + rule_id)` fingerprint; changing it would invalidate every existing baseline file. Documented as a LOW residual risk.
 
 #### LOW-03 — Sanitized SMT symbol collisions
-- Location: `crates/authproof-smt/src/expr.rs` (`sanitize`)
-- Failure mode: hex-escaping non-alphanumeric characters can collide with literal underscores/digits in distinct identifier names, merging distinct fields/GUCs. Use length-prefix/escape scheme.
-- Status: [OPEN]
+- Location: `crates/authproof-smt/src/expr.rs:518-534` (`sanitize`)
+- Failure mode: hex-escaping non-alphanumeric characters with `_xx` collides with literal underscores/digits in distinct identifier names, merging distinct fields/GUCs.
+- Status: [FIXED] — non-identifier bytes now escape as `$xx` (a valid SMT-LIB simple-symbol character not valid in Python/SQL identifiers), making the encoding injective while preserving ordinary names; unit test `expr::tests::sanitize_is_injective_for_escaped_names`; full gate passed.
 
 #### LOW-04 — `rls_forced` parsed but unused in verification model
-- Location: `crates/authproof-parse/src/sql/statements.rs:92-102`; `crates/authproof-smt/src/rls.rs`
-- Failure mode: `ALTER TABLE ... FORCE ROW LEVEL SECURITY` is tracked but never influences checks; owner-role bypass assumptions may differ from PostgreSQL semantics. Document limitation or model it.
-- Status: [OPEN]
+- Location: `crates/authproof-parse/src/sql/statements.rs`; `crates/authproof-smt/src/rls.rs`
+- Failure mode: `ALTER TABLE ... FORCE ROW LEVEL SECURITY` is tracked but never influences checks; owner-role bypass assumptions may differ from PostgreSQL semantics.
+- Status: [FIXED] — limitation documented in README ("What it does not prove"): verifier assumes the application database role is not the table owner because `rls_forced`/owner-bypass semantics are not modeled.
 
 #### LOW-05 — SQL policy `TO` roles ignored
-- Location: `crates/authproof-parse/src/sql/statements.rs:107-136`
-- Failure mode: RLS `TO role` clause discarded; policies are applied to all roles (potentially over-conservative or unsound for role-restricted policies). Document limitation or model.
-- Status: [OPEN]
+- Location: `crates/authproof-parse/src/sql/statements.rs`; `crates/authproof-ir/src/model.rs`; `crates/authproof-smt/src/compiler.rs`; `crates/authproof-smt/src/rls.rs`
+- Failure mode: RLS `TO role` clause was discarded; policies were applied to all roles, which could be unsound for role-restricted restrictive policies.
+- Status: [FIXED] — `RlsPolicy.roles` now preserves `TO` roles for CREATE and ALTER POLICY (with `PUBLIC` normalized to all roles); non-`PUBLIC` role-scoped policies produce an explicit `Unmodeled` issue instead of being applied to every role. Regression tests `policy_role_targets_are_preserved_and_public_means_all_roles` (parse), `role_scoped_rls_policy_is_unmodeled_not_safe` (CLI); README documents the limitation; full gate passed.
