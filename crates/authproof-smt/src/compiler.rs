@@ -273,11 +273,12 @@ fn report_role_scoped_policies(
     schema: Option<&TableSchema>,
     access: &DataAccess,
     plan: &mut CompiledEndpoint,
-) {
-    let Some(schema) = schema else { return };
+) -> bool {
+    let Some(schema) = schema else { return false };
     if !schema.rls_enabled || access.uses_service_role {
-        return;
+        return false;
     }
+    let mut found = false;
     for policy in schema.policies.iter().filter(|policy| {
         policy.table == schema.name
             && (policy.command == access.op || policy.command == QueryOp::All)
@@ -288,6 +289,28 @@ fn report_role_scoped_policies(
             policy.name,
             schema.name,
             policy.roles.join(", ")
+        ));
+        found = true;
+    }
+    found
+}
+
+fn report_unmodelable_access(
+    access: &DataAccess,
+    schema: Option<&TableSchema>,
+    location: &str,
+    plan: &mut CompiledEndpoint,
+) {
+    if access.is_raw_dynamic_sql {
+        plan.push_issue(format!(
+            "raw dynamic SQL access to `{}` at {location} cannot be modeled soundly",
+            access.table
+        ));
+    }
+    if schema.is_none() && !access.is_raw_dynamic_sql {
+        plan.push_issue(format!(
+            "no table schema available for `{}` accessed at {location}; RLS behavior cannot be modeled",
+            access.table
         ));
     }
 }
@@ -305,26 +328,15 @@ fn compile_access(
     let schema = ctx.table_schema(&access.table);
     let (access_gucs_resolved, rls_gucs_resolved) =
         resolve_access_gucs(ctx, access, schema, &location, plan);
-    report_role_scoped_policies(schema, access, plan);
-    if access.is_raw_dynamic_sql {
-        plan.push_issue(format!(
-            "raw dynamic SQL access to `{}` at {location} cannot be modeled soundly",
-            access.table
-        ));
-    }
-    if schema.is_none() && !access.is_raw_dynamic_sql {
-        plan.push_issue(format!(
-            "no table schema available for `{}` accessed at {location}; RLS behavior cannot be modeled",
-            access.table
-        ));
-    }
+    let role_scoped = report_role_scoped_policies(schema, access, plan);
+    report_unmodelable_access(access, schema, &location, plan);
 
     let mut modeled_template = None;
     if !access.is_raw_dynamic_sql {
         if let Some(schema) = schema {
             let mut builder = QueryBuilder::new(ctx, access.uses_service_role);
             builder.assert_expr(guards_expr.to_owned());
-            let mut modeled = access_gucs_resolved;
+            let mut modeled = access_gucs_resolved && !role_scoped;
             if modeled {
                 for filter in &access.filters {
                     match lower_predicate(&mut builder, filter) {
@@ -381,15 +393,17 @@ fn compile_access(
         });
     }
 
-    push_rls_checks(
-        endpoint,
-        ctx,
-        guards_expr,
-        access,
-        access_index,
-        rls_gucs_resolved,
-        plan,
-    );
+    if !role_scoped {
+        push_rls_checks(
+            endpoint,
+            ctx,
+            guards_expr,
+            access,
+            access_index,
+            rls_gucs_resolved,
+            plan,
+        );
+    }
 
     if let Some(template) = modeled_template {
         let mut builder = template;
