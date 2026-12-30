@@ -12,11 +12,11 @@ Include:
 
 - The affected version or commit.
 - A minimal reproduction (source files, `authoof.yaml`, and schema) or a description of the policy/report where the issue occurs.
-- The observed result and why it is wrong (for example, a `Verified` verdict for code that is actually exploitable, a malformed proof bundle accepted by `verify-bundle`, or a command execution path reachable from untrusted repository files).
+- The observed result and why it is wrong (for example, a `ProvenSafe` verdict for code that is actually exploitable, a malformed proof bundle accepted by `verify-bundle`, or a command execution path reachable from untrusted repository files).
 
 ## Scope
 
-Reports with the highest priority are soundness flaws in the verifier: cases where unparsed, dynamic, or unsupported code is reported as `Verified`, where a `Violated` counter-example is fabricated or invalid, or where proof-bundle signature verification can be bypassed. Parser panics or crashes on untrusted source and solver-output handling bugs are also in scope.
+Reports with the highest priority are soundness flaws in the verifier: cases where unparsed, dynamic, or unsupported code is reported as `ProvenSafe`, where a `ProvenViolation` counter-example is fabricated or invalid, or where proof-bundle signature verification can be bypassed. Parser panics or crashes on untrusted source and solver-output handling bugs are also in scope.
 
 General dependency vulnerabilities without a demonstrated impact on Authoof should be reported upstream.
 
