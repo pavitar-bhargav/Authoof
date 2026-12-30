@@ -5,13 +5,13 @@ use std::path::Path;
 
 use authproof_ir::{Predicate, QueryOp, RlsPolicy, SourceSpan};
 use sqlparser::ast::{
-    AlterFunctionAction, AlterFunctionKind, AlterFunctionOperation, AlterPolicyOperation,
-    AlterTableOperation, CreatePolicyCommand, CreatePolicyType, FunctionSecurity, ObjectName,
+    AlterPolicyOperation, AlterTableOperation, CreatePolicyCommand, CreatePolicyType, ObjectName,
     Owner, Statement,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
+use super::functions::{self, FunctionChange};
 use super::predicate::lower_sql_predicate;
 use super::split::{SqlChunk, split_statements};
 use crate::ParseError;
@@ -23,19 +23,13 @@ pub(crate) struct SqlExtraction {
     pub function_changes: Vec<FunctionChange>,
 }
 
-/// Ordered changes to a function's `SECURITY DEFINER` status.
-#[derive(Debug)]
-pub(crate) enum FunctionChange {
-    SetDefiner { name: String, definer: bool },
-    Rename { from: String, to: String },
-}
-
 /// Ordered changes to policies on one table.
 #[derive(Debug)]
 pub(crate) enum PolicyChange {
     Upsert(RlsPolicy),
     Remove {
         name: String,
+        if_exists: bool,
     },
     Rename {
         from: String,
@@ -97,20 +91,9 @@ fn apply_statement(
         Statement::CreatePolicy(policy) => apply_create_policy(policy, chunk, path, tables),
         Statement::AlterPolicy(alter) => apply_alter_policy(alter, chunk, path, tables),
         Statement::DropPolicy(policy) => apply_drop_policy(policy, chunk, path, tables),
-        Statement::CreateFunction(function) => {
-            apply_create_function(function, function_changes);
-        }
-        Statement::AlterFunction(alter) => apply_alter_function(alter, function_changes),
-        Statement::DropFunction(drop_function) => {
-            for desc in &drop_function.func_desc {
-                if let Some(name) = object_name_last(&desc.name) {
-                    function_changes.push(FunctionChange::SetDefiner {
-                        name,
-                        definer: false,
-                    });
-                }
-            }
-        }
+        Statement::CreateFunction(function) => functions::create(function, function_changes),
+        Statement::AlterFunction(alter) => functions::alter(alter, function_changes),
+        Statement::DropFunction(drop_function) => functions::drop(drop_function, function_changes),
         _ => {}
     }
 }
@@ -244,61 +227,8 @@ fn apply_drop_policy(
     let table = ensure_table(tables, &table_name, chunk_span(chunk, path));
     table.policy_changes.push(PolicyChange::Remove {
         name: policy.name.value.clone(),
+        if_exists: policy.if_exists,
     });
-}
-
-fn apply_create_function(
-    function: &sqlparser::ast::CreateFunction,
-    function_changes: &mut Vec<FunctionChange>,
-) {
-    let Some(name) = object_name_last(&function.name) else {
-        return;
-    };
-    if matches!(function.security, Some(FunctionSecurity::Definer)) {
-        function_changes.push(FunctionChange::SetDefiner {
-            name,
-            definer: true,
-        });
-    } else if function.or_replace
-        || function.or_alter
-        || matches!(function.security, Some(FunctionSecurity::Invoker))
-    {
-        function_changes.push(FunctionChange::SetDefiner {
-            name,
-            definer: false,
-        });
-    }
-}
-
-fn apply_alter_function(
-    alter: &sqlparser::ast::AlterFunction,
-    function_changes: &mut Vec<FunctionChange>,
-) {
-    if !matches!(alter.kind, AlterFunctionKind::Function) {
-        return;
-    }
-    let Some(name) = object_name_last(&alter.function.name) else {
-        return;
-    };
-    match &alter.operation {
-        AlterFunctionOperation::RenameTo { new_name } => {
-            function_changes.push(FunctionChange::Rename {
-                from: name,
-                to: new_name.value.clone(),
-            });
-        }
-        AlterFunctionOperation::Actions { actions, .. } => {
-            for action in actions {
-                if let AlterFunctionAction::Security { security, .. } = action {
-                    function_changes.push(FunctionChange::SetDefiner {
-                        name: name.clone(),
-                        definer: matches!(security, FunctionSecurity::Definer),
-                    });
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 fn ensure_table<'a>(

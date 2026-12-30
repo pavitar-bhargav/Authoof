@@ -6,15 +6,15 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod accumulate;
 mod discover;
 mod python;
 mod sql;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use authproof_ir::{EndpointIr, PolicySpec, TableSchema, WorkspaceIr};
+use authproof_ir::{PolicySpec, WorkspaceIr};
 use rayon::prelude::*;
 use thiserror::Error;
 use walkdir::{DirEntry, WalkDir};
@@ -23,7 +23,7 @@ pub use discover::{
     DiscoveredRoute, DiscoveredTable, ProjectDiscovery, TableSource, discover_project,
 };
 
-use crate::sql::{FunctionChange, PolicyChange, SqlExtraction, TableDelta};
+use crate::accumulate::{Accumulator, FileExtraction, extract_file};
 
 /// Options controlling workspace discovery.
 #[derive(Debug, Clone)]
@@ -114,7 +114,9 @@ pub enum ParseError {
 /// Parse every Python and SQL file under `root` into deterministic workspace IR.
 ///
 /// Endpoints are ordered by source location and id; tables are ordered by name;
-/// security-definer functions are sorted and deduplicated.
+/// security-definer functions are sorted and deduplicated. SQL files outside
+/// migration directories are applied before files inside them, and each group
+/// is ordered by relative path.
 pub fn parse_workspace(root: &Path, policy: &PolicySpec) -> Result<WorkspaceIr, ParseError> {
     parse_workspace_with_options(root, policy, &ParseOptions::default())
 }
@@ -125,8 +127,8 @@ pub fn parse_workspace_with_options(
     policy: &PolicySpec,
     options: &ParseOptions,
 ) -> Result<WorkspaceIr, ParseError> {
-    let files = discover_files(root, options)?;
-    extract_files(&files, policy)
+    let mut files = discover_files(root, options)?;
+    extract_files(&mut files, policy)
 }
 
 /// Parse one Python file together with every SQL schema file under `root`.
@@ -157,11 +159,11 @@ pub fn parse_file_with_schemas_with_options(
         })
         .collect();
     files.push(target);
-    files.sort_by(|left, right| left.relative.cmp(&right.relative));
-    extract_files(&files, policy)
+    extract_files(&mut files, policy)
 }
 
-fn extract_files(files: &[SourceFile], policy: &PolicySpec) -> Result<WorkspaceIr, ParseError> {
+fn extract_files(files: &mut [SourceFile], policy: &PolicySpec) -> Result<WorkspaceIr, ParseError> {
+    files.sort_by(compare_source_files);
     let results: Vec<Result<FileExtraction, ParseError>> = files
         .par_iter()
         .map(|file| extract_file(file, policy))
@@ -268,8 +270,21 @@ fn discover_files(root: &Path, options: &ParseOptions) -> Result<Vec<SourceFile>
             kind,
         });
     }
-    files.sort_by(|left, right| left.relative.cmp(&right.relative));
+    files.sort_by(compare_source_files);
     Ok(files)
+}
+
+fn compare_source_files(left: &SourceFile, right: &SourceFile) -> std::cmp::Ordering {
+    source_order_key(left).cmp(&source_order_key(right))
+}
+
+fn source_order_key(file: &SourceFile) -> (u8, &Path) {
+    let in_migrations = file.relative.components().any(|component| {
+        component.as_os_str().to_str().is_some_and(|name| {
+            name.eq_ignore_ascii_case("migrations") || name.eq_ignore_ascii_case("migration")
+        })
+    });
+    (u8::from(in_migrations), file.relative.as_path())
 }
 
 fn source_kind(path: &Path) -> Option<SourceKind> {
@@ -301,196 +316,4 @@ fn is_ignored_directory(entry: &DirEntry, root: &Path, options: &ParseOptions) -
             || relative == normalized
             || relative.starts_with(&format!("{normalized}/"))
     })
-}
-
-#[derive(Default)]
-struct FileExtraction {
-    endpoints: Vec<python::ExtractedEndpoint>,
-    router_notes: Vec<String>,
-    tables: Vec<TableDelta>,
-    function_changes: Vec<FunctionChange>,
-}
-
-fn extract_file(file: &SourceFile, policy: &PolicySpec) -> Result<FileExtraction, ParseError> {
-    let source = fs::read_to_string(&file.full).map_err(|source| ParseError::Io {
-        path: file.full.clone(),
-        source,
-    })?;
-    match file.kind {
-        SourceKind::Python => {
-            let extraction = python::extract_file_detailed(&file.relative, &source, policy)?;
-            Ok(FileExtraction {
-                endpoints: extraction.endpoints,
-                router_notes: extraction.unresolved_includes,
-                ..FileExtraction::default()
-            })
-        }
-        SourceKind::Sql => {
-            let SqlExtraction {
-                tables,
-                function_changes,
-            } = sql::extract_file(&file.relative, &source)?;
-            Ok(FileExtraction {
-                tables,
-                function_changes,
-                ..FileExtraction::default()
-            })
-        }
-    }
-}
-
-#[derive(Default)]
-struct Accumulator {
-    endpoints: Vec<python::ExtractedEndpoint>,
-    router_notes: Vec<String>,
-    tables: BTreeMap<String, TableSchema>,
-    security_definer_functions: BTreeSet<String>,
-}
-
-impl Accumulator {
-    fn add(&mut self, extraction: FileExtraction) {
-        self.endpoints.extend(extraction.endpoints);
-        self.router_notes.extend(extraction.router_notes);
-        for table in extraction.tables {
-            self.merge_table(table);
-        }
-        for change in extraction.function_changes {
-            self.apply_function_change(change);
-        }
-    }
-
-    fn apply_function_change(&mut self, change: FunctionChange) {
-        match change {
-            FunctionChange::SetDefiner { name, definer } => {
-                if definer {
-                    self.security_definer_functions.insert(name);
-                } else {
-                    self.security_definer_functions.remove(&name);
-                }
-            }
-            FunctionChange::Rename { from, to } => {
-                if self.security_definer_functions.remove(&from) {
-                    self.security_definer_functions.insert(to);
-                }
-            }
-        }
-    }
-
-    fn merge_table(&mut self, delta: TableDelta) {
-        let TableDelta {
-            name,
-            columns,
-            rls_enabled,
-            rls_forced,
-            policy_changes,
-            span,
-        } = delta;
-        let existing = self
-            .tables
-            .entry(name.clone())
-            .or_insert_with(|| TableSchema {
-                name,
-                columns: Vec::new(),
-                rls_enabled: false,
-                rls_forced: false,
-                policies: Vec::new(),
-                span,
-            });
-        for column in columns {
-            if !existing.columns.contains(&column) {
-                existing.columns.push(column);
-            }
-        }
-        if let Some(enabled) = rls_enabled {
-            existing.rls_enabled = enabled;
-        }
-        if let Some(forced) = rls_forced {
-            existing.rls_forced = forced;
-        }
-        for change in policy_changes {
-            apply_policy_change(existing, change);
-        }
-    }
-
-    fn finish(mut self) -> WorkspaceIr {
-        self.router_notes.sort();
-        self.router_notes.dedup();
-        if !self.router_notes.is_empty() {
-            // A router included from another module cannot be resolved from
-            // per-file syntax, so every router-backed endpoint is conservatively
-            // left unmodeled until cross-file resolution exists.
-            for extracted in &mut self.endpoints {
-                if !extracted.router_backed {
-                    continue;
-                }
-                for note in &self.router_notes {
-                    if !extracted.endpoint.unmodeled_notes.contains(note) {
-                        extracted.endpoint.unmodeled_notes.push(note.clone());
-                    }
-                }
-            }
-        }
-        let mut endpoints: Vec<EndpointIr> = self
-            .endpoints
-            .into_iter()
-            .map(|extracted| extracted.endpoint)
-            .collect();
-        endpoints.sort_by(|left, right| {
-            left.span
-                .file
-                .cmp(&right.span.file)
-                .then(left.span.line.cmp(&right.span.line))
-                .then(left.span.column.cmp(&right.span.column))
-                .then(left.id.cmp(&right.id))
-        });
-        WorkspaceIr {
-            endpoints,
-            tables: self.tables.into_values().collect(),
-            security_definer_functions: self.security_definer_functions.into_iter().collect(),
-        }
-    }
-}
-
-fn apply_policy_change(table: &mut TableSchema, change: PolicyChange) {
-    match change {
-        PolicyChange::Upsert(policy) => {
-            if let Some(existing) = table
-                .policies
-                .iter_mut()
-                .find(|existing| existing.name == policy.name)
-            {
-                *existing = policy;
-            } else {
-                table.policies.push(policy);
-            }
-        }
-        PolicyChange::Remove { name } => {
-            table.policies.retain(|policy| policy.name != name);
-        }
-        PolicyChange::Rename { from, to } => {
-            if let Some(policy) = table.policies.iter_mut().find(|policy| policy.name == from) {
-                policy.name = to;
-            }
-        }
-        PolicyChange::Alter {
-            name,
-            using_expr,
-            with_check_expr,
-            roles,
-            span,
-        } => {
-            if let Some(policy) = table.policies.iter_mut().find(|policy| policy.name == name) {
-                if let Some(expr) = using_expr {
-                    policy.using_expr = Some(expr);
-                }
-                if let Some(expr) = with_check_expr {
-                    policy.with_check_expr = Some(expr);
-                }
-                if let Some(roles) = roles {
-                    policy.roles = roles;
-                }
-                policy.span = span;
-            }
-        }
-    }
 }

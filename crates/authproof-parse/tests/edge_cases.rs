@@ -1107,3 +1107,171 @@ ALTER POLICY app_only ON invoices TO member, admin USING (org_id = 1);
     let everyone = policies.iter().find(|p| p.name == "everyone").unwrap();
     assert_eq!(everyone.roles, Vec::<String>::new());
 }
+
+#[test]
+fn function_overloads_and_schemas_do_not_clear_security_definer() {
+    let workspace = Workspace::new("definer-overloads");
+    workspace.write(
+        "schema.sql",
+        "\
+CREATE FUNCTION public.audit(integer) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN END $$;
+
+CREATE FUNCTION public.audit(text) RETURNS void
+LANGUAGE plpgsql SECURITY INVOKER AS $$ BEGIN END $$;
+
+CREATE OR REPLACE FUNCTION private.audit(integer) RETURNS void
+LANGUAGE plpgsql SECURITY INVOKER AS $$ BEGIN END $$;
+
+DROP FUNCTION public.audit(text);
+ALTER FUNCTION public.audit(text) SECURITY INVOKER;
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.security_definer_functions, vec!["audit"]);
+
+    let replaced = Workspace::new("definer-exact-replace");
+    replaced.write(
+        "schema.sql",
+        "\
+CREATE FUNCTION public.audit(integer) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN END $$;
+CREATE OR REPLACE FUNCTION public.audit(integer) RETURNS void
+LANGUAGE plpgsql SECURITY INVOKER AS $$ BEGIN END $$;
+",
+    );
+    let ir = replaced.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.security_definer_functions, Vec::<String>::new());
+
+    let dropped = Workspace::new("definer-exact-drop");
+    dropped.write(
+        "schema.sql",
+        "\
+CREATE FUNCTION public.audit(integer) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN END $$;
+DROP FUNCTION public.audit(integer);
+",
+    );
+    let ir = dropped.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.security_definer_functions, Vec::<String>::new());
+}
+
+#[test]
+fn function_rename_only_moves_matching_overload_identity() {
+    let workspace = Workspace::new("definer-rename-overload");
+    workspace.write(
+        "schema.sql",
+        "\
+CREATE FUNCTION old_name(integer) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN END $$;
+ALTER FUNCTION old_name(text) RENAME TO other_name;
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.security_definer_functions, vec!["old_name"]);
+
+    let uncertain = Workspace::new("definer-rename-schema");
+    uncertain.write(
+        "schema.sql",
+        "\
+CREATE FUNCTION public.old_name(integer) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN END $$;
+ALTER FUNCTION old_name(integer) RENAME TO new_name;
+",
+    );
+    let ir = uncertain.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.security_definer_functions, vec!["new_name", "old_name"]);
+}
+
+#[test]
+fn root_schema_policy_is_altered_by_migration_directory() {
+    let workspace = Workspace::new("schema-before-migrations");
+    workspace.write(
+        "schema.sql",
+        "\
+CREATE TABLE invoices (id integer, org_id integer);
+CREATE POLICY tenant ON invoices USING (org_id = current_setting('app.tenant_id')::int);
+",
+    );
+    workspace.write(
+        "migrations/001_loosen.sql",
+        "ALTER POLICY tenant ON invoices USING (true);\n",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.tables[0].policies.len(), 1);
+    assert_eq!(
+        ir.tables[0].policies[0].using_expr,
+        Some(Predicate::Const(true))
+    );
+}
+
+#[test]
+fn unmatched_policy_deltas_are_reported_as_unmodeled() {
+    let workspace = Workspace::new("unmatched-policy-delta");
+    workspace.write(
+        "app.py",
+        "\
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get(\"/notes\")
+def list_notes():
+    return []
+",
+    );
+    workspace.write(
+        "00_loosen.sql",
+        "\
+ALTER POLICY tenant ON invoices USING (true);
+DROP POLICY missing ON invoices;
+ALTER POLICY old_name ON invoices RENAME TO new_name;
+",
+    );
+    workspace.write(
+        "schema.sql",
+        "\
+CREATE TABLE invoices (id integer, org_id integer);
+CREATE POLICY tenant ON invoices USING (org_id = 1);
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    let notes = &single_endpoint(&ir).unmodeled_notes;
+    for expected in [
+        "ALTER POLICY tenant",
+        "DROP POLICY missing",
+        "ALTER POLICY old_name RENAME TO new_name",
+    ] {
+        assert!(
+            notes.iter().any(|note| note.contains(expected)),
+            "expected schema note containing {expected:?}, got {notes:?}"
+        );
+    }
+}
+
+#[test]
+fn drop_policy_if_exists_is_a_safe_noop_when_policy_is_absent() {
+    let workspace = Workspace::new("drop-policy-if-exists");
+    workspace.write(
+        "app.py",
+        "\
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get(\"/notes\")
+def list_notes():
+    return []
+",
+    );
+    workspace.write(
+        "schema.sql",
+        "\
+CREATE TABLE invoices (id integer, org_id integer);
+DROP POLICY IF EXISTS missing ON invoices;
+CREATE POLICY tenant ON invoices USING (org_id = 1);
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(single_endpoint(&ir).unmodeled_notes, Vec::<String>::new());
+}

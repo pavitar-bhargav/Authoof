@@ -930,3 +930,119 @@ def get_note(
     assert_not_proven_safe(&outcome);
     assert_unmodeled_contains(&outcome, "targets specific role(s) [app_user]");
 }
+
+#[test]
+fn migration_directory_policy_loosening_after_root_schema_is_detected() {
+    let app = app_source(
+        "",
+        "\
+@app.get(\"/api/notes/{note_id}\")
+def get_note(
+    note_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    db.execute(
+        text(\"SELECT set_config('app.tenant_id', :tenant_id, true)\"),
+        {\"tenant_id\": str(user.org_id)},
+    )
+    return db.execute(
+        select(Note).where(Note.id == note_id)
+    ).scalar_one_or_none()
+",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("app.py"), app).unwrap();
+    fs::write(dir.path().join("schema.sql"), BASE_SCHEMA).unwrap();
+    fs::create_dir_all(dir.path().join("migrations")).unwrap();
+    fs::write(
+        dir.path().join("migrations/001_loosen.sql"),
+        "\
+ALTER POLICY notes_tenant_isolation ON notes
+    USING (true) WITH CHECK (true);
+",
+    )
+    .unwrap();
+    let policy = PolicySpec::from_str(BASE_POLICY).unwrap();
+    let workspace = parse_workspace(dir.path(), &policy).unwrap();
+    let report = verify_workspace(&workspace, &policy).unwrap();
+    let outcome = &report.verdicts[0].outcome;
+    assert!(
+        matches!(
+            outcome,
+            VerificationOutcome::ProvenViolation { rule_id, .. }
+                if rule_id == "tenant-isolation" || rule_id == "rls-permissive"
+        ),
+        "expected tenant-isolation or rls-permissive violation, got {outcome:?}"
+    );
+}
+
+#[test]
+fn policy_delta_sorted_before_schema_is_unmodeled_not_safe() {
+    let app = app_source(
+        "",
+        "\
+@app.get(\"/api/notes/{note_id}\")
+def get_note(
+    note_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    db.execute(
+        text(\"SELECT set_config('app.tenant_id', :tenant_id, true)\"),
+        {\"tenant_id\": str(user.org_id)},
+    )
+    return db.execute(
+        select(Note).where(Note.id == note_id)
+    ).scalar_one_or_none()
+",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("app.py"), app).unwrap();
+    fs::write(dir.path().join("schema.sql"), BASE_SCHEMA).unwrap();
+    fs::write(
+        dir.path().join("00_loosen.sql"),
+        "\
+ALTER POLICY notes_tenant_isolation ON notes
+    USING (true) WITH CHECK (true);
+",
+    )
+    .unwrap();
+    let policy = PolicySpec::from_str(BASE_POLICY).unwrap();
+    let workspace = parse_workspace(dir.path(), &policy).unwrap();
+    let report = verify_workspace(&workspace, &policy).unwrap();
+    let outcome = report.verdicts[0].outcome.clone();
+    assert_not_proven_safe(&outcome);
+    assert_unmodeled_contains(&outcome, "ALTER POLICY notes_tenant_isolation");
+}
+
+#[test]
+fn invoker_overload_does_not_clear_security_definer_unmodeled() {
+    let app = app_source(
+        "",
+        "\
+@app.get(\"/api/invoices\")
+def get_invoices(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    _ = func.audit(1)
+    return db.execute(select(Invoice).where(Invoice.org_id == user.org_id)).all()
+",
+    );
+    let schema = format!(
+        "{BASE_SCHEMA}\
+CREATE FUNCTION public.audit(integer) RETURNS integer
+LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;
+CREATE FUNCTION public.audit(text) RETURNS integer
+LANGUAGE sql SECURITY INVOKER AS $$ SELECT 1 $$;
+"
+    );
+    let (workspace, outcome) = verify(&app, &schema, BASE_POLICY);
+    assert_eq!(workspace.security_definer_functions, vec!["audit"]);
+    assert_not_proven_safe(&outcome);
+    assert_unmodeled_contains(
+        &outcome,
+        "references SECURITY DEFINER function 'audit' which may bypass RLS",
+    );
+}
