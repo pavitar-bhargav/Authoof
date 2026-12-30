@@ -98,13 +98,13 @@ pub fn write_public_key(path: &Path, encoded: &str) -> Result<(), CliError> {
 
 fn write_key(path: &Path, encoded: &str, unix_mode: u32) -> Result<(), CliError> {
     reject_symlink(path)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|source| CliError::KeyWrite {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| CliError::KeyWrite {
+            path: path.to_path_buf(),
+            source,
+        })?;
     }
     let (mut file, temp_path) =
         create_temp_file(path, unix_mode).map_err(|source| CliError::KeyWrite {

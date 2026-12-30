@@ -127,13 +127,12 @@ pub(crate) fn analyze<'a>(
                 &mut local_factories,
                 &mut local_sessions,
             );
-            if matches!(node.kind(), "yield" | "return_statement") {
-                if let Some(service) =
+            if matches!(node.kind(), "yield" | "return_statement")
+                && let Some(service) =
                     session_reference(node, source, &local_factories, &local_sessions)
-                {
-                    yielded_session = true;
-                    yielded_service |= service;
-                }
+            {
+                yielded_session = true;
+                yielded_service |= service;
             }
         });
 
@@ -271,10 +270,10 @@ fn session_reference(
                 }
             }
             "call" => {
-                if let Some(name) = ast::callee_name(child, source) {
-                    if let Some(service) = factories.get(&name) {
-                        found = Some(*service);
-                    }
+                if let Some(name) = ast::callee_name(child, source)
+                    && let Some(service) = factories.get(&name)
+                {
+                    found = Some(*service);
                 }
             }
             _ => {}

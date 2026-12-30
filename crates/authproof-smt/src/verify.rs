@@ -3,7 +3,8 @@
 use std::cell::RefCell;
 
 use authproof_ir::{
-    EndpointIr, EndpointVerdict, PolicySpec, VerificationOutcome, VerificationReport, WorkspaceIr,
+    EndpointIr, EndpointVerdict, PolicySpec, VerificationOutcome, VerificationReport, Violation,
+    WorkspaceIr,
 };
 use rayon::prelude::*;
 use thiserror::Error;
@@ -231,15 +232,28 @@ pub(crate) fn execute_endpoint(
     let compiled = compile_endpoint(endpoint, workspace, policy);
     let mut timed_out = false;
     let mut unknowns = Vec::new();
+    let mut violations: Vec<Violation> = Vec::new();
 
     for check in &compiled.violation_checks {
+        if let Some(rule_id) = check.rule_id.as_deref() {
+            // Why: one rule can produce several checks for an endpoint (for
+            // example two queries against the same table); a single
+            // counter-example per rule keeps reports, SARIF fingerprints, and
+            // baselines consistent.
+            if violations
+                .iter()
+                .any(|violation| violation.rule_id.as_str() == rule_id)
+            {
+                continue;
+            }
+        }
         match run_query(solver, &check.query, MODEL_SYMBOLS, timeout_ms)? {
             QueryOutcome::Sat(model) => {
                 let rule_id = check.rule_id.clone().ok_or_else(|| {
                     SolverError::Protocol("violation check is missing a rule id".to_owned())
                 })?;
                 let counter_example = translate_model(&model, policy)?;
-                return Ok(VerificationOutcome::ProvenViolation {
+                violations.push(Violation {
                     rule_id,
                     summary: check.summary.clone(),
                     counter_example,
@@ -258,6 +272,16 @@ pub(crate) fn execute_endpoint(
                 }
             }
         }
+    }
+
+    if let Some((primary, additional)) = violations.split_first() {
+        return Ok(VerificationOutcome::ProvenViolation {
+            rule_id: primary.rule_id.clone(),
+            summary: primary.summary.clone(),
+            counter_example: primary.counter_example.clone(),
+            smt_trace: primary.smt_trace.clone(),
+            additional_violations: additional.to_vec(),
+        });
     }
 
     if timed_out {

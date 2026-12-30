@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use authproof_ir::{EndpointVerdict, VerificationOutcome};
+use authproof_ir::{EndpointIr, EndpointVerdict, VerificationOutcome, Violation};
 
 use crate::pipeline::Evaluation;
 use crate::rules::{
@@ -55,19 +55,27 @@ header p { margin: 0; color: var(--muted); }
   display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
   margin: 0 0 14px;
 }
+.controls label { color: var(--muted); font-size: 0.85rem; }
 .controls input, .controls select {
   background: var(--surface); color: var(--text);
   border: 1px solid var(--border); border-radius: 8px;
   padding: 8px 11px; font: inherit;
 }
 .controls input { flex: 1 1 260px; min-width: 0; }
+.filter-count { color: var(--muted); font-size: 0.85rem; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .table-wrap {
   overflow-x: auto; background: var(--surface);
   border: 1px solid var(--border); border-radius: 12px;
 }
 table { width: 100%; border-collapse: collapse; min-width: 820px; }
 th, td { text-align: left; padding: 11px 14px; vertical-align: top; border-bottom: 1px solid var(--border); }
-th { background: var(--surface-2); color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; }
+thead th { background: var(--surface-2); color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; }
+tbody th { font-weight: 600; }
+.visually-hidden {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 tbody tr:last-child td { border-bottom: 0; }
 code { background: var(--code-bg); padding: 1px 5px; border-radius: 5px; font: 0.88em ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
 pre {
@@ -93,6 +101,9 @@ details p { margin: 7px 0 0; font-size: 0.86rem; }
 .trace summary { font-weight: 500; }
 #empty-filter { display: none; padding: 16px; color: var(--muted); }
 footer { margin-top: 22px; color: var(--muted); font-size: 0.8rem; }
+@media (prefers-reduced-motion: reduce) {
+  * { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+}
 @media (max-width: 640px) {
   main { padding: 20px 14px 40px; }
   header h1 { font-size: 1.4rem; }
@@ -104,6 +115,7 @@ const SCRIPT: &str = r"
   var search = document.getElementById('filter-search');
   var verdict = document.getElementById('filter-verdict');
   var empty = document.getElementById('empty-filter');
+  var count = document.getElementById('filter-count');
   var rows = Array.prototype.slice.call(
     document.querySelectorAll('#permissions-table tbody tr')
   );
@@ -121,6 +133,9 @@ const SCRIPT: &str = r"
       if (show) { visible += 1; }
     });
     if (empty) { empty.style.display = visible === 0 ? 'block' : 'none'; }
+    if (count) {
+      count.textContent = 'Showing ' + visible + ' of ' + rows.length + ' endpoints';
+    }
   }
   if (search) { search.addEventListener('input', apply); }
   if (verdict) { verdict.addEventListener('change', apply); }
@@ -175,15 +190,25 @@ pub fn render_html(evaluation: &Evaluation) -> String {
     );
     html.push_str("</section>\n");
     html.push_str("<div class=\"controls\">\n");
-    html.push_str("<input id=\"filter-search\" type=\"search\" placeholder=\"Filter by endpoint, path, guard, or table…\" aria-label=\"Filter permissions\">\n");
-    html.push_str("<select id=\"filter-verdict\" aria-label=\"Filter by verdict\">\n");
+    html.push_str("<label for=\"filter-search\">Filter</label>\n");
+    html.push_str("<input id=\"filter-search\" type=\"search\" placeholder=\"Endpoint, path, guard, or table…\">\n");
+    html.push_str("<label for=\"filter-verdict\">Verdict</label>\n");
+    html.push_str("<select id=\"filter-verdict\">\n");
     html.push_str("<option value=\"all\">All verdicts</option>\n");
     html.push_str("<option value=\"proven_safe\">Proven Safe</option>\n");
     html.push_str("<option value=\"proven_violation\">Violations</option>\n");
     html.push_str("<option value=\"unmodeled\">Unmodeled</option>\n");
-    html.push_str("</select>\n</div>\n");
+    html.push_str("</select>\n");
+    let _ = writeln!(
+        html,
+        "<span id=\"filter-count\" class=\"filter-count\" role=\"status\" aria-live=\"polite\">Showing {} of {} endpoints</span>",
+        evaluation.report.verdicts.len(),
+        evaluation.report.verdicts.len()
+    );
+    html.push_str("</div>\n");
     html.push_str("<div class=\"table-wrap\">\n<table id=\"permissions-table\">\n");
-    html.push_str("<thead><tr><th>Endpoint</th><th>Method</th><th>Guards</th><th>Tables Touched</th><th>Verdict</th></tr></thead>\n<tbody>\n");
+    html.push_str("<caption class=\"visually-hidden\">Endpoint authorization verdicts</caption>\n");
+    html.push_str("<thead><tr><th scope=\"col\">Endpoint</th><th scope=\"col\">Method</th><th scope=\"col\">Guards</th><th scope=\"col\">Tables Touched</th><th scope=\"col\">Verdict</th></tr></thead>\n<tbody>\n");
     for verdict in &evaluation.report.verdicts {
         push_row(&mut html, evaluation, verdict);
     }
@@ -254,7 +279,7 @@ fn push_row(html: &mut String, evaluation: &Evaluation, verdict: &EndpointVerdic
     let _ = writeln!(html, "<tr data-verdict=\"{kind}\">");
     let _ = writeln!(
         html,
-        "<td><div><code>{}</code></div><div class=\"meta\">{}</div></td>",
+        "<th scope=\"row\"><div><code>{}</code></div><div class=\"meta\">{}</div></th>",
         escape_html(path),
         escape_html(&meta)
     );
@@ -290,31 +315,10 @@ fn push_row(html: &mut String, evaluation: &Evaluation, verdict: &EndpointVerdic
     );
     match &verdict.outcome {
         VerificationOutcome::ProvenSafe => {}
-        VerificationOutcome::ProvenViolation {
-            rule_id,
-            summary,
-            counter_example,
-            smt_trace,
-        } => {
-            let counter_text = format_counter_example(counter_example, primary_table(endpoint));
-            let _ = write!(html, "<span class=\"rule\">{}</span>", escape_html(rule_id));
-            html.push_str("<details><summary>Z3 counter-example &amp; remediation</summary>");
-            let _ = write!(html, "<p>{}</p>", escape_html(summary));
-            let _ = write!(
-                html,
-                "<p><strong>Counter-example:</strong> <code>{}</code></p>",
-                escape_html(&counter_text)
-            );
-            let _ = write!(
-                html,
-                "<p class=\"remediation\"><strong>Remediation:</strong> {}</p>",
-                escape_html(remediation(rule_id))
-            );
-            let _ = write!(
-                html,
-                "<details class=\"trace\"><summary>SMT-LIB2 trace</summary><pre>{}</pre></details></details>",
-                escape_html(smt_trace)
-            );
+        VerificationOutcome::ProvenViolation { .. } => {
+            for violation in verdict.outcome.violations() {
+                push_violation(html, endpoint, &violation);
+            }
         }
         VerificationOutcome::Unmodeled { reason } => {
             html.push_str("<details><summary>Why it was not modeled</summary>");
@@ -327,6 +331,32 @@ fn push_row(html: &mut String, evaluation: &Evaluation, verdict: &EndpointVerdic
         }
     }
     html.push_str("</td>\n</tr>\n");
+}
+
+fn push_violation(html: &mut String, endpoint: Option<&EndpointIr>, violation: &Violation) {
+    let counter_text = format_counter_example(&violation.counter_example, primary_table(endpoint));
+    let _ = write!(
+        html,
+        "<span class=\"rule\">{}</span>",
+        escape_html(&violation.rule_id)
+    );
+    html.push_str("<details><summary>Z3 counter-example &amp; remediation</summary>");
+    let _ = write!(html, "<p>{}</p>", escape_html(&violation.summary));
+    let _ = write!(
+        html,
+        "<p><strong>Counter-example:</strong> <code>{}</code></p>",
+        escape_html(&counter_text)
+    );
+    let _ = write!(
+        html,
+        "<p class=\"remediation\"><strong>Remediation:</strong> {}</p>",
+        escape_html(remediation(&violation.rule_id))
+    );
+    let _ = write!(
+        html,
+        "<details class=\"trace\"><summary>SMT-LIB2 trace</summary><pre>{}</pre></details></details>",
+        escape_html(&violation.smt_trace)
+    );
 }
 
 fn escape_html(input: &str) -> String {

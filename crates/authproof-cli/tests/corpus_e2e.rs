@@ -65,6 +65,7 @@ fn corpus_matches_ground_truth() {
                     summary,
                     counter_example,
                     smt_trace,
+                    ..
                 },
                 Some(expected),
             ) => {

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use authproof_ir::{Predicate, QueryOp};
+use authproof_ir::{FieldRef, Predicate, QueryOp};
 
 /// What a local Python variable represents for provenance tracking.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +15,8 @@ pub(crate) enum VarKind {
     PathParam(String),
     /// A scalar bound from a query string or other non-path source.
     Scalar(String),
+    /// A field reference passed through a helper-call argument.
+    Field(FieldRef),
     /// A database session, possibly using an RLS-bypassing role.
     DbSession { uses_service_role: bool },
     /// A dependency result we cannot classify.

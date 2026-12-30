@@ -119,6 +119,15 @@ struct CacheSummary {
 }
 
 #[derive(Serialize)]
+struct McpViolation {
+    rule_id: String,
+    summary: String,
+    counter_example: CounterExample,
+    counter_example_text: String,
+    remediation: &'static str,
+}
+
+#[derive(Serialize)]
 struct VerdictOutput<'a> {
     endpoint_id: &'a str,
     method: Option<&'static str>,
@@ -133,6 +142,8 @@ struct VerdictOutput<'a> {
     counter_example: Option<&'a CounterExample>,
     counter_example_text: Option<String>,
     remediation: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    additional_violations: Vec<McpViolation>,
     unmodeled_reason: Option<&'a str>,
     guards: Vec<String>,
     tables: Vec<String>,
@@ -320,6 +331,9 @@ fn generate_regression_test(state: &ServerState, arguments: &Value) -> Result<Va
                 baseline: None,
                 timeout_ms: state.timeout_ms,
                 elapsed_ms: 0,
+                parse_ms: 0,
+                verify_ms: 0,
+                cache_stats: None,
             };
             let test = regen_tests::render_tests(&evaluation).map_err(|error| {
                 ToolError::Failed(format!("failed to generate regression test: {error}"))
@@ -425,6 +439,7 @@ fn verdict_output<'a>(
         counter_example: None,
         counter_example_text: None,
         remediation: None,
+        additional_violations: Vec::new(),
         unmodeled_reason: None,
         guards: endpoint
             .map(|endpoint| vec![format_guards(&endpoint.guards)])
@@ -438,6 +453,7 @@ fn verdict_output<'a>(
             rule_id,
             summary,
             counter_example,
+            additional_violations,
             ..
         } => {
             output.outcome = "proven_violation";
@@ -449,6 +465,19 @@ fn verdict_output<'a>(
                 primary_table(endpoint),
             ));
             output.remediation = Some(remediation(rule_id));
+            output.additional_violations = additional_violations
+                .iter()
+                .map(|violation| McpViolation {
+                    rule_id: violation.rule_id.clone(),
+                    summary: violation.summary.clone(),
+                    counter_example: violation.counter_example.clone(),
+                    counter_example_text: format_counter_example(
+                        &violation.counter_example,
+                        primary_table(endpoint),
+                    ),
+                    remediation: remediation(&violation.rule_id),
+                })
+                .collect();
         }
         VerificationOutcome::Unmodeled { reason } => {
             output.outcome = "unmodeled";

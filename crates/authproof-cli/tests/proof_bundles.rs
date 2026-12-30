@@ -399,7 +399,7 @@ fn verify_bundle_rejects_validly_signed_bundle_with_zero_endpoints() {
 
     let payload = json!({
         "schema_version": 1,
-        "tool_version": "0.1.1",
+        "tool_version": env!("CARGO_PKG_VERSION"),
         "generated_at": "2026-01-01T00:00:00Z",
         "git": {"commit_sha": "deadbeef", "dirty": false},
         "policy_sha256": "00",
@@ -426,4 +426,45 @@ fn verify_bundle_rejects_validly_signed_bundle_with_zero_endpoints() {
         stderr(&rejected)
     );
     assert_eq!(stdout(&rejected), "");
+}
+
+#[test]
+fn proof_bundle_endpoint_hashes_are_deterministic_across_runs() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    clean_repo(&repo, SAFE_FIXTURE);
+    let (private_key, _) = keygen(temp.path());
+    let first_path = temp.path().join("first.json");
+    let second_path = temp.path().join("second.json");
+    let first = prove(&repo, &private_key, &first_path);
+    let second = prove(&repo, &private_key, &second_path);
+
+    let first_payload = &first["payload"];
+    let second_payload = &second["payload"];
+    assert_eq!(
+        first_payload["policy_sha256"],
+        second_payload["policy_sha256"]
+    );
+    assert_eq!(first_payload["git"], second_payload["git"]);
+    assert_eq!(first_payload["summary"], second_payload["summary"]);
+    assert_eq!(first_payload["endpoints"], second_payload["endpoints"]);
+    let first_hash = first_payload["endpoints"][0]["smt2_sha256"]
+        .as_str()
+        .unwrap();
+    assert_eq!(first_hash.len(), 64);
+    assert_eq!(
+        first_hash,
+        second_payload["endpoints"][0]["smt2_sha256"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(first_payload["generated_at"].as_str().unwrap().len(), 20);
+    assert_eq!(
+        code(&verify(&first_path, &temp.path().join("keys/public.key"))),
+        0
+    );
+    assert_eq!(
+        code(&verify(&second_path, &temp.path().join("keys/public.key"))),
+        0
+    );
 }

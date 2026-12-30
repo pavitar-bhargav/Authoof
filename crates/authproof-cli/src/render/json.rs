@@ -36,6 +36,26 @@ struct JsonSummary {
     total: usize,
     coverage_percent: f64,
     duration_ms: u64,
+    parse_ms: u64,
+    verify_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache: Option<JsonCache>,
+}
+
+#[derive(Serialize)]
+struct JsonCache {
+    hits: usize,
+    misses: usize,
+}
+
+#[derive(Serialize)]
+struct JsonViolation {
+    rule_id: String,
+    summary: String,
+    counter_example: CounterExample,
+    counter_example_text: String,
+    remediation: &'static str,
+    smt_trace: String,
 }
 
 #[derive(Serialize)]
@@ -54,6 +74,8 @@ struct JsonVerdict<'a> {
     counter_example_text: Option<String>,
     remediation: Option<&'static str>,
     smt_trace: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    additional_violations: Vec<JsonViolation>,
     unmodeled_reason: Option<&'a str>,
     baselined: bool,
     guards: Vec<String>,
@@ -85,6 +107,12 @@ pub fn render_json(evaluation: &Evaluation) -> Result<String, CliError> {
             total: summary.total,
             coverage_percent: coverage,
             duration_ms: evaluation.elapsed_ms,
+            parse_ms: evaluation.parse_ms,
+            verify_ms: evaluation.verify_ms,
+            cache: evaluation.cache_stats.map(|stats| JsonCache {
+                hits: stats.hits,
+                misses: stats.misses,
+            }),
         },
         verdicts,
     };
@@ -110,6 +138,7 @@ fn verdict_json<'a>(evaluation: &'a Evaluation, verdict: &'a EndpointVerdict) ->
         counter_example_text: None,
         remediation: None,
         smt_trace: None,
+        additional_violations: Vec::new(),
         unmodeled_reason: None,
         baselined: false,
         guards: Vec::new(),
@@ -126,6 +155,7 @@ fn verdict_json<'a>(evaluation: &'a Evaluation, verdict: &'a EndpointVerdict) ->
             summary,
             counter_example,
             smt_trace,
+            additional_violations,
         } => {
             view.outcome = "proven_violation";
             view.rule_id = Some(rule_id);
@@ -137,6 +167,20 @@ fn verdict_json<'a>(evaluation: &'a Evaluation, verdict: &'a EndpointVerdict) ->
             ));
             view.remediation = Some(remediation(rule_id));
             view.smt_trace = Some(smt_trace);
+            view.additional_violations = additional_violations
+                .iter()
+                .map(|violation| JsonViolation {
+                    rule_id: violation.rule_id.clone(),
+                    summary: violation.summary.clone(),
+                    counter_example_text: format_counter_example(
+                        &violation.counter_example,
+                        primary_table(endpoint),
+                    ),
+                    counter_example: violation.counter_example.clone(),
+                    remediation: remediation(&violation.rule_id),
+                    smt_trace: violation.smt_trace.clone(),
+                })
+                .collect();
             view.baselined = evaluation.is_baselined(verdict);
         }
         VerificationOutcome::Unmodeled { reason } => {

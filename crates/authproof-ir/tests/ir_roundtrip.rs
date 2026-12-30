@@ -253,6 +253,7 @@ fn verification_outcomes_roundtrip() {
             summary: "cross-tenant read".to_owned(),
             counter_example: counter_example.clone(),
             smt_trace: "(check-sat)\nunsat".to_owned(),
+            additional_violations: Vec::new(),
         },
         VerificationOutcome::Unmodeled {
             reason: "dynamic SQL query cannot be lowered".to_owned(),

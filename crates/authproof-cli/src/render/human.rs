@@ -45,25 +45,33 @@ pub fn render_human(evaluation: &Evaluation) -> String {
         let source = source_cache
             .entry(source_path.clone())
             .or_insert_with(|| fs::read_to_string(&source_path).ok());
-        let diagnostic = match &verdict.outcome {
+        let findings = match &verdict.outcome {
             VerificationOutcome::ProvenSafe => continue,
-            VerificationOutcome::ProvenViolation {
-                rule_id,
-                summary,
-                counter_example,
-                ..
-            } => {
-                let counter_text = format_counter_example(counter_example, primary_table(endpoint));
-                FindingDiagnostic {
-                    message: format!("{} violates `{rule_id}`: {summary}", verdict.endpoint_id),
-                    code: rule_id.clone(),
-                    severity: Severity::Error,
-                    label: format!("counter-example: {counter_text}"),
-                    snippet: build_snippet(&verdict.span.file, source.as_deref(), &verdict.span),
-                    help: Some(remediation(rule_id).to_owned()),
-                }
-            }
-            VerificationOutcome::Unmodeled { reason } => FindingDiagnostic {
+            VerificationOutcome::ProvenViolation { .. } => verdict
+                .outcome
+                .violations()
+                .into_iter()
+                .map(|violation| {
+                    let counter_text =
+                        format_counter_example(&violation.counter_example, primary_table(endpoint));
+                    FindingDiagnostic {
+                        message: format!(
+                            "{} violates `{}`: {}",
+                            verdict.endpoint_id, violation.rule_id, violation.summary
+                        ),
+                        code: violation.rule_id.clone(),
+                        severity: Severity::Error,
+                        label: format!("counter-example: {counter_text}"),
+                        snippet: build_snippet(
+                            &verdict.span.file,
+                            source.as_deref(),
+                            &verdict.span,
+                        ),
+                        help: Some(remediation(&violation.rule_id).to_owned()),
+                    }
+                })
+                .collect::<Vec<_>>(),
+            VerificationOutcome::Unmodeled { reason } => vec![FindingDiagnostic {
                 message: format!(
                     "{} could not be modeled soundly: {reason}",
                     verdict.endpoint_id
@@ -73,22 +81,36 @@ pub fn render_human(evaluation: &Evaluation) -> String {
                 label: "not proven safe".to_owned(),
                 snippet: build_snippet(&verdict.span.file, source.as_deref(), &verdict.span),
                 help: Some(remediation("unmodeled").to_owned()),
-            },
+            }],
         };
-        output.push_str(&render_diagnostic(&diagnostic));
-        if !output.ends_with('\n') {
+        for diagnostic in findings {
+            output.push_str(&render_diagnostic(&diagnostic));
+            if !output.ends_with('\n') {
+                output.push('\n');
+            }
             output.push('\n');
         }
-        output.push('\n');
     }
     let summary = evaluation.summary();
     let _ = write!(
         output,
-        "Proven Safe (UNSAT): {} | Violations (SAT): {} | Unmodeled: {} | Time: {}ms",
-        summary.proven_safe, summary.violations, summary.unmodeled, evaluation.elapsed_ms
+        "Proven Safe (UNSAT): {} | Violations (SAT): {} | Unmodeled: {} | Time: {}ms (parse {}ms, verify {}ms)",
+        summary.proven_safe,
+        summary.violations,
+        summary.unmodeled,
+        evaluation.elapsed_ms,
+        evaluation.parse_ms,
+        evaluation.verify_ms
     );
     if evaluation.baseline.is_some() {
         let _ = write!(output, " | Baselined: {}", summary.baselined);
+    }
+    if let Some(cache) = evaluation.cache_stats {
+        let _ = write!(
+            output,
+            " | Cache: {} hit(s), {} miss(es)",
+            cache.hits, cache.misses
+        );
     }
     output.push('\n');
     output

@@ -4,11 +4,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use authproof_ir::{EndpointVerdict, VerificationOutcome, VerificationReport};
+use authproof_ir::{EndpointVerdict, VerificationReport};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::CliError;
+use crate::fs_safety;
 
 /// File name written by `authoof baseline` inside the project root.
 pub const BASELINE_FILE_NAME: &str = ".authoof-baseline.json";
@@ -66,22 +67,18 @@ pub fn write_baseline(
     report: &VerificationReport,
 ) -> Result<(PathBuf, usize), CliError> {
     let path = root.join(BASELINE_FILE_NAME);
-    let mut entries: Vec<BaselineEntry> = report
-        .verdicts
-        .iter()
-        .filter_map(|verdict| match &verdict.outcome {
-            VerificationOutcome::ProvenViolation { rule_id, .. } => {
-                let file = normalize_file(&verdict.span.file);
-                Some(BaselineEntry {
-                    fingerprint: fingerprint_parts(&file, &verdict.endpoint_id, rule_id),
-                    file,
-                    endpoint_id: verdict.endpoint_id.clone(),
-                    rule_id: rule_id.clone(),
-                })
-            }
-            VerificationOutcome::ProvenSafe | VerificationOutcome::Unmodeled { .. } => None,
-        })
-        .collect();
+    let mut entries: Vec<BaselineEntry> = Vec::new();
+    for verdict in &report.verdicts {
+        let file = normalize_file(&verdict.span.file);
+        for rule_id in verdict.outcome.violation_rule_ids() {
+            entries.push(BaselineEntry {
+                fingerprint: fingerprint_parts(&file, &verdict.endpoint_id, rule_id),
+                file: file.clone(),
+                endpoint_id: verdict.endpoint_id.clone(),
+                rule_id: rule_id.to_owned(),
+            });
+        }
+    }
     entries.sort_by(|left, right| {
         left.file
             .cmp(&right.file)
@@ -100,9 +97,11 @@ pub fn write_baseline(
             path: path.clone(),
             message: format!("failed to serialize baseline: {error}"),
         })?;
-    fs::write(&path, format!("{json}\n")).map_err(|source| CliError::BaselineWrite {
-        path: path.clone(),
-        source,
+    fs_safety::write_file(&path, &format!("{json}\n")).map_err(|source| {
+        CliError::BaselineWrite {
+            path: path.clone(),
+            source,
+        }
     })?;
     Ok((path, count))
 }

@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::fs;
 use std::path::Path;
 
 use authproof_ir::{AuthGuard, PolicySpec};
@@ -10,6 +9,7 @@ use authproof_parse::{ProjectDiscovery, discover_project};
 
 use crate::config::validate_root;
 use crate::error::CliError;
+use crate::fs_safety;
 use crate::output::stdout_line;
 use crate::rules::{format_guards, method_str};
 
@@ -20,7 +20,9 @@ pub fn run(root: &Path, force: bool) -> Result<u8, CliError> {
     if !force {
         for name in ["authoof.yaml", "authproof.yaml"] {
             let existing = root.join(name);
-            if existing.exists() {
+            // Why: `Path::exists` follows symlinks, so a dangling symlink would
+            // look absent and later be followed by the write.
+            if std::fs::symlink_metadata(&existing).is_ok() {
                 return Err(CliError::ConfigExists { path: existing });
             }
         }
@@ -35,29 +37,52 @@ pub fn run(root: &Path, force: bool) -> Result<u8, CliError> {
             }
         }
     }
-    if roles.is_empty() {
-        roles.insert("member".to_owned());
-    }
+    let placeholder_role = if roles.is_empty() {
+        let placeholder = "authenticated".to_owned();
+        roles.insert(placeholder.clone());
+        Some(placeholder)
+    } else {
+        None
+    };
 
-    let draft = render_draft(&discovery, &roles);
+    let draft = render_draft(&discovery, &roles, placeholder_role.as_deref());
     PolicySpec::from_str(&draft).map_err(|error| CliError::DraftInvalid {
         message: error.to_string(),
     })?;
-    fs::write(&config_path, draft).map_err(|source| CliError::ConfigWrite {
+    fs_safety::write_file(&config_path, &draft).map_err(|source| CliError::ConfigWrite {
         path: config_path.clone(),
         source,
     })?;
 
-    print_summary(&discovery, &roles, &config_path, root)?;
+    print_summary(
+        &discovery,
+        &roles,
+        placeholder_role.as_deref(),
+        &config_path,
+        root,
+    )?;
     Ok(0)
 }
 
-fn render_draft(discovery: &ProjectDiscovery, roles: &BTreeSet<String>) -> String {
+fn render_draft(
+    discovery: &ProjectDiscovery,
+    roles: &BTreeSet<String>,
+    placeholder_role: Option<&str>,
+) -> String {
     let mut draft = String::new();
     draft.push_str("# authoof.yaml — drafted by `authoof init`.\n");
     draft.push_str("# Review every rule before relying on this policy in CI.\n");
     draft.push_str("version: 1\n\n");
-    draft.push_str("# Role names discovered in guards and role checks.\n");
+    if let Some(placeholder) = placeholder_role {
+        draft.push_str("# No role names were discovered in guards or role checks. The policy\n");
+        let _ = writeln!(
+            draft,
+            "# schema requires at least one role, so `{placeholder}` is a placeholder."
+        );
+        draft.push_str("# Replace it with the role names your application actually uses.\n");
+    } else {
+        draft.push_str("# Role names discovered in guards and role checks.\n");
+    }
     draft.push_str("roles:\n");
     for role in roles {
         let _ = writeln!(draft, "  - {}", yaml_quote(role));
@@ -102,14 +127,29 @@ fn render_draft(discovery: &ProjectDiscovery, roles: &BTreeSet<String>) -> Strin
         );
     }
 
+    push_rls_guc_hint(discovery, &mut draft);
+
     draft.push_str("\n# Route authorization inferred from decorators, router dependencies,\n");
     draft.push_str("# and guards. Unguarded routes conservatively require every known role;\n");
     draft.push_str("# set `allow_public: true` only after confirming a route is public.\n");
-    if discovery.routes.is_empty() {
+    let (modeled, unmodeled): (Vec<_>, Vec<_>) = discovery
+        .routes
+        .iter()
+        .partition(|route| route.notes.is_empty());
+    for route in unmodeled {
+        let _ = writeln!(
+            draft,
+            "# Skipped {} {}: {}",
+            method_str(route.method),
+            route.path,
+            comment_text(&route.notes.join("; "))
+        );
+    }
+    if modeled.is_empty() {
         draft.push_str("route_rules: []\n");
     } else {
         draft.push_str("route_rules:\n");
-        for route in &discovery.routes {
+        for route in modeled {
             let pattern = route_pattern(&route.path);
             let (allow_public, required_roles) = route_auth(&route.guards, roles);
             let _ = writeln!(draft, "  # {} {}", method_str(route.method), route.path);
@@ -128,6 +168,26 @@ fn render_draft(discovery: &ProjectDiscovery, roles: &BTreeSet<String>) -> Strin
         }
     }
     draft
+}
+
+fn push_rls_guc_hint(discovery: &ProjectDiscovery, draft: &mut String) {
+    if discovery.rls_gucs.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        draft,
+        "\n# RLS policies reference session GUC(s): {}",
+        discovery.rls_gucs.join(", ")
+    );
+    draft.push_str("# These settings are not trusted automatically. Add each name under\n");
+    draft.push_str("# `trusted_session_gucs` only if middleware or connection setup sets it\n");
+    draft.push_str("# from the authenticated user's tenant id; never trust request-controlled\n");
+    draft.push_str("# values. Otherwise endpoints on tables using these policies remain\n");
+    draft.push_str("# Unmodeled.\n");
+    draft.push_str("# trusted_session_gucs:\n");
+    for guc in &discovery.rls_gucs {
+        let _ = writeln!(draft, "#   - {}", yaml_quote(guc));
+    }
 }
 
 fn route_pattern(path: &str) -> String {
@@ -177,9 +237,20 @@ fn yaml_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+fn comment_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| match character {
+            '\n' | '\r' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
 fn print_summary(
     discovery: &ProjectDiscovery,
     roles: &BTreeSet<String>,
+    placeholder_role: Option<&str>,
     config_path: &Path,
     root: &Path,
 ) -> Result<(), CliError> {
@@ -206,11 +277,51 @@ fn print_summary(
             format_guards(&route.guards)
         ))?;
     }
-    stdout_line(&format!(
-        "Detected {} role(s): {}",
-        roles.len(),
-        roles.iter().cloned().collect::<Vec<_>>().join(", ")
-    ))?;
+    let unmodeled: Vec<_> = discovery
+        .routes
+        .iter()
+        .filter(|route| !route.notes.is_empty())
+        .collect();
+    if !unmodeled.is_empty() {
+        stdout_line(&format!(
+            "Warning: {} route(s) could not be fully modeled and were skipped from route_rules:",
+            unmodeled.len()
+        ))?;
+        for route in unmodeled {
+            stdout_line(&format!(
+                "  {} {}: {}",
+                method_str(route.method),
+                route.path,
+                comment_text(&route.notes.join("; "))
+            ))?;
+        }
+    }
+    if !discovery.router_notes.is_empty() {
+        stdout_line(&format!(
+            "Unresolved router mounting ({} note(s)):",
+            discovery.router_notes.len()
+        ))?;
+        for note in &discovery.router_notes {
+            stdout_line(&format!("  - {}", comment_text(note)))?;
+        }
+    }
+    if !discovery.rls_gucs.is_empty() {
+        stdout_line(&format!(
+            "Note: RLS policies reference session GUC(s): {}. See `trusted_session_gucs` comments in the draft; values are not trusted automatically.",
+            discovery.rls_gucs.join(", ")
+        ))?;
+    }
+    if let Some(placeholder) = placeholder_role {
+        stdout_line(&format!(
+            "No role names discovered; drafted placeholder role '{placeholder}' (replace it with your application's roles)"
+        ))?;
+    } else {
+        stdout_line(&format!(
+            "Detected {} role(s): {}",
+            roles.len(),
+            roles.iter().cloned().collect::<Vec<_>>().join(", ")
+        ))?;
+    }
     stdout_line(&format!("Wrote {}", config_path.display()))?;
     stdout_line("")?;
     stdout_line(&format!("Next: authoof check {}", root.display()))?;

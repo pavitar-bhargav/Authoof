@@ -10,8 +10,8 @@ use super::guc::{self, RawSqlClass};
 use super::predicate;
 use super::service;
 
-impl<'a> Analyzer<'a, '_> {
-    pub(super) fn eval_expr(&mut self, node: Node<'a>, env: &LocalEnv, depth: usize) -> Value {
+impl<'tree> Analyzer<'_, 'tree, '_> {
+    pub(super) fn eval_expr(&mut self, node: Node<'tree>, env: &LocalEnv, depth: usize) -> Value {
         let node = ast::unwrap_parentheses(node);
         match node.kind() {
             "identifier" => self.eval_identifier(node, env),
@@ -31,11 +31,13 @@ impl<'a> Analyzer<'a, '_> {
             }
             "await" => ast::first_named_child(node)
                 .map_or(Value::Other, |child| self.eval_expr(child, env, depth)),
+            "attribute" => predicate::lower_field_ref(node, env, self.ctx)
+                .map_or(Value::Other, |field| Value::Var(VarKind::Field(field))),
             _ => Value::Other,
         }
     }
 
-    fn eval_identifier(&self, node: Node<'a>, env: &LocalEnv) -> Value {
+    fn eval_identifier(&self, node: Node<'tree>, env: &LocalEnv) -> Value {
         let name = ast::text(node, self.ctx.source);
         if let Some(query) = env.queries.get(name) {
             return Value::Query(query.clone());
@@ -55,15 +57,15 @@ impl<'a> Analyzer<'a, '_> {
         Value::Other
     }
 
-    fn eval_children(&mut self, node: Node<'a>, env: &LocalEnv, depth: usize) {
+    fn eval_children(&mut self, node: Node<'tree>, env: &LocalEnv, depth: usize) {
         let mut cursor = node.walk();
-        let children: Vec<Node<'a>> = node.named_children(&mut cursor).collect();
+        let children: Vec<Node<'tree>> = node.named_children(&mut cursor).collect();
         for child in children {
             self.eval_expr(child, env, depth);
         }
     }
 
-    fn eval_call(&mut self, node: Node<'a>, env: &LocalEnv, depth: usize) -> Value {
+    fn eval_call(&mut self, node: Node<'tree>, env: &LocalEnv, depth: usize) -> Value {
         let Some(function) = ast::call_function(node) else {
             return Value::Other;
         };
@@ -82,7 +84,7 @@ impl<'a> Analyzer<'a, '_> {
 
     fn eval_identifier_call(
         &mut self,
-        call: Node<'a>,
+        call: Node<'tree>,
         name: &str,
         env: &LocalEnv,
         depth: usize,
@@ -120,6 +122,9 @@ impl<'a> Analyzer<'a, '_> {
                     || service::looks_like_service_name(name),
             };
         }
+        if let Some(target) = self.ctx.external_functions.get(name).cloned() {
+            return self.eval_external_helper_call(call, &target, env, depth);
+        }
         if let Some(helper) = self.ctx.functions.get(name).copied() {
             return self.eval_helper_call(call, helper, env, depth);
         }
@@ -136,8 +141,8 @@ impl<'a> Analyzer<'a, '_> {
 
     fn eval_method_call(
         &mut self,
-        call: Node<'a>,
-        function: Node<'a>,
+        call: Node<'tree>,
+        function: Node<'tree>,
         env: &LocalEnv,
         depth: usize,
     ) -> Value {
@@ -148,6 +153,10 @@ impl<'a> Analyzer<'a, '_> {
             self.eval_arguments(call, env, depth);
             self.push_referenced_function(attribute);
             return Value::Other;
+        }
+        if let Some(value) = self.eval_module_member_call(call, object_node, attribute, env, depth)
+        {
+            return value;
         }
         let object = self.eval_expr(object_node, env, depth);
         if let Some(session_service) = session_service(&object) {
@@ -203,9 +212,76 @@ impl<'a> Analyzer<'a, '_> {
         }
     }
 
+    fn eval_module_member_call(
+        &mut self,
+        call: Node<'tree>,
+        object_node: Node<'tree>,
+        attribute: &str,
+        env: &LocalEnv,
+        depth: usize,
+    ) -> Option<Value> {
+        let object_node = ast::unwrap_parentheses(object_node);
+        if object_node.kind() != "identifier" {
+            return None;
+        }
+        let module_alias = ast::text(object_node, self.ctx.source).to_string();
+        let file = self.ctx.module_aliases.get(&module_alias)?.clone();
+        let label = format!("{module_alias}.{attribute}");
+        let Some(project) = self.ctx.project else {
+            return Some(self.reject_module_call(call, env, depth, &label));
+        };
+        let Some(exports) = project.exports(&file) else {
+            return Some(self.reject_module_call(call, env, depth, &label));
+        };
+        if exports.ambiguous.contains(attribute) {
+            return Some(self.reject_module_call(call, env, depth, &label));
+        }
+        let Some(symbol) = exports.symbols.get(attribute) else {
+            return Some(self.reject_module_call(call, env, depth, &label));
+        };
+        if let Some(table) = symbol.model.clone() {
+            return Some(Value::Instance(self.build_instance(call, &table, env)));
+        }
+        if let Some(target) = symbol.function.clone() {
+            return Some(self.eval_external_helper_call(call, &target, env, depth));
+        }
+        if let Some(uses_service_role) = symbol.session_factory {
+            return Some(Value::Session { uses_service_role });
+        }
+        if symbol.session_function || symbol.service_function {
+            return Some(Value::Session {
+                uses_service_role: symbol.service_function
+                    || service::looks_like_service_name(attribute),
+            });
+        }
+        self.eval_arguments(call, env, depth);
+        let note = self.note_at(
+            call,
+            &format!("call to module member `{label}` cannot be modeled soundly"),
+        );
+        self.push_note(note);
+        Some(Value::Other)
+    }
+
+    fn reject_module_call(
+        &mut self,
+        call: Node<'tree>,
+        env: &LocalEnv,
+        depth: usize,
+        label: &str,
+    ) -> Value {
+        self.eval_arguments(call, env, depth);
+        let note = self.note_at(
+            call,
+            &format!("unresolved call to `{label}` cannot be modeled soundly"),
+        );
+        self.push_note(note);
+        Value::Other
+    }
+
     fn eval_session_method(
         &mut self,
-        call: Node<'a>,
+        call: Node<'tree>,
         attribute: &str,
         session_service: bool,
         env: &LocalEnv,
@@ -246,7 +322,7 @@ impl<'a> Analyzer<'a, '_> {
 
     fn apply_query_filters(
         &mut self,
-        call: Node<'a>,
+        call: Node<'tree>,
         query: &mut QuerySpec,
         attribute: &str,
         env: &LocalEnv,
@@ -281,7 +357,7 @@ impl<'a> Analyzer<'a, '_> {
 
     fn eval_query_method(
         &mut self,
-        call: Node<'a>,
+        call: Node<'tree>,
         mut query: QuerySpec,
         attribute: &str,
         env: &LocalEnv,
@@ -379,7 +455,7 @@ impl<'a> Analyzer<'a, '_> {
         }
     }
 
-    fn emit_terminal_query(&mut self, query: QuerySpec, call: Node<'a>) -> Value {
+    fn emit_terminal_query(&mut self, query: QuerySpec, call: Node<'tree>) -> Value {
         let result = QueryResult {
             table: query.table.clone(),
             filters: query.filters.clone(),
@@ -391,7 +467,7 @@ impl<'a> Analyzer<'a, '_> {
 
     fn eval_result_method(
         &mut self,
-        call: Node<'a>,
+        call: Node<'tree>,
         result: QueryResult,
         attribute: &str,
         env: &LocalEnv,
@@ -422,7 +498,7 @@ impl<'a> Analyzer<'a, '_> {
         }
     }
 
-    fn eval_arguments(&mut self, call: Node<'a>, env: &LocalEnv, depth: usize) {
+    fn eval_arguments(&mut self, call: Node<'tree>, env: &LocalEnv, depth: usize) {
         for argument in ast::positional_args(call) {
             self.eval_expr(argument, env, depth);
         }
@@ -431,7 +507,7 @@ impl<'a> Analyzer<'a, '_> {
         }
     }
 
-    fn build_free_query(&mut self, call: Node<'a>, op: QueryOp, _env: &LocalEnv) -> Value {
+    fn build_free_query(&mut self, call: Node<'tree>, op: QueryOp, _env: &LocalEnv) -> Value {
         let args = ast::positional_args(call);
         let table = if args.len() == 1 {
             model_table_from_node(args[0], self.ctx)
@@ -462,7 +538,7 @@ impl<'a> Analyzer<'a, '_> {
         }
     }
 
-    fn build_session_query(&mut self, call: Node<'a>, session_service: bool) -> Value {
+    fn build_session_query(&mut self, call: Node<'tree>, session_service: bool) -> Value {
         let args = ast::positional_args(call);
         let table = if args.len() == 1 {
             model_table_from_node(args[0], self.ctx)
@@ -493,7 +569,7 @@ impl<'a> Analyzer<'a, '_> {
         }
     }
 
-    fn build_instance(&self, call: Node<'a>, table: &str, env: &LocalEnv) -> ModelInsert {
+    fn build_instance(&self, call: Node<'tree>, table: &str, env: &LocalEnv) -> ModelInsert {
         let mut assignments = Vec::new();
         for (name, value) in ast::keyword_args(call) {
             let key = ast::text(name, self.ctx.source).to_string();
@@ -518,7 +594,7 @@ impl<'a> Analyzer<'a, '_> {
 
     fn eval_execute(
         &mut self,
-        call: Node<'a>,
+        call: Node<'tree>,
         session_service: bool,
         env: &LocalEnv,
         depth: usize,
@@ -591,10 +667,10 @@ impl<'a> Analyzer<'a, '_> {
     fn handle_raw_sql(
         &mut self,
         text: &SqlText,
-        call: Node<'a>,
-        argument: Node<'a>,
+        call: Node<'tree>,
+        argument: Node<'tree>,
         session_service: bool,
-        parameters: Option<Node<'a>>,
+        parameters: Option<Node<'tree>>,
         env: &LocalEnv,
     ) {
         for name in guc::sql_function_references(&text.sql) {
@@ -625,7 +701,7 @@ impl<'a> Analyzer<'a, '_> {
         self.emit_access(table, op, Vec::new(), session_service, true, call);
     }
 
-    fn eval_add(&mut self, call: Node<'a>, session_service: bool, env: &LocalEnv, depth: usize) {
+    fn eval_add(&mut self, call: Node<'tree>, session_service: bool, env: &LocalEnv, depth: usize) {
         let Some(argument) = ast::positional_args(call).into_iter().next() else {
             return;
         };
@@ -657,7 +733,7 @@ impl<'a> Analyzer<'a, '_> {
 
     fn eval_session_delete(
         &mut self,
-        call: Node<'a>,
+        call: Node<'tree>,
         session_service: bool,
         env: &LocalEnv,
         depth: usize,
@@ -704,7 +780,7 @@ impl<'a> Analyzer<'a, '_> {
         }
     }
 
-    fn eval_get(&mut self, call: Node<'a>, session_service: bool, env: &LocalEnv) -> Value {
+    fn eval_get(&mut self, call: Node<'tree>, session_service: bool, env: &LocalEnv) -> Value {
         let args = ast::positional_args(call);
         let Some(model_node) = args.first().copied() else {
             return Value::Other;
@@ -974,10 +1050,10 @@ fn receiver_is_session_like(node: Node<'_>, source: &str) -> bool {
     service::looks_like_session_name(name)
 }
 
-fn model_table_from_node<'a>(
+fn model_table_from_node<'ctx>(
     node: Node<'_>,
-    ctx: &'a super::context::ModuleCtx<'a>,
-) -> Option<&'a str> {
+    ctx: &'ctx super::context::ModuleCtx<'_>,
+) -> Option<&'ctx str> {
     let node = ast::unwrap_parentheses(node);
     let name = match node.kind() {
         "identifier" => ast::text(node, ctx.source),

@@ -9,6 +9,7 @@ use crate::cli::{
     ReportArgs, SetupAgentArgs, VerifyBundleArgs,
 };
 use crate::error::CliError;
+use crate::fs_safety;
 use crate::output::{stderr_line, stdout_line, write_stdout};
 use crate::render::report_html;
 use crate::render::{human, json, sarif};
@@ -71,6 +72,11 @@ fn run_check(args: &CheckArgs) -> Result<u8, CliError> {
         let path = regen_tests::write_tests(dir, &evaluation)?;
         stderr_line(&format!("Wrote regression tests to {}", path.display()));
     }
+    if evaluation.report.verdicts.is_empty() {
+        stderr_line(
+            "warning: no FastAPI endpoints were discovered; check the project path and route definitions, or run `authoof init <PATH>` to see detected routes",
+        );
+    }
     let summary = evaluation.summary();
     let failed = summary.new_violations > 0 || (args.strict_unmodeled && summary.unmodeled > 0);
     match args.format {
@@ -96,6 +102,10 @@ fn run_baseline(args: &BaselineArgs) -> Result<u8, CliError> {
         "Wrote {count} violation fingerprint(s) to {}",
         path.display()
     ))?;
+    stdout_line(&format!(
+        "Suppress recorded violations with: authoof check <PATH> --baseline {}",
+        path.display()
+    ))?;
     Ok(0)
 }
 
@@ -104,15 +114,13 @@ fn run_report(args: &ReportArgs) -> Result<u8, CliError> {
     let (policy, config_path) = config::load_policy(&args.path, args.config.as_deref())?;
     let evaluation = pipeline::evaluate(&args.path, &config_path, &policy, timeout_ms, None, None)?;
     let html = report_html::render_html(&evaluation);
-    if let Some(parent) = args.out.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|source| CliError::ReportWrite {
-                path: args.out.clone(),
-                source,
-            })?;
+    fs_safety::ensure_parent_dir(&args.out, &args.path).map_err(|source| {
+        CliError::ReportWrite {
+            path: args.out.clone(),
+            source,
         }
-    }
-    fs::write(&args.out, html).map_err(|source| CliError::ReportWrite {
+    })?;
+    fs_safety::write_file(&args.out, &html).map_err(|source| CliError::ReportWrite {
         path: args.out.clone(),
         source,
     })?;
@@ -148,7 +156,14 @@ fn run_prove(args: &ProveArgs) -> Result<u8, CliError> {
         return Err(CliError::NoEndpoints);
     }
     let signing_key = keys::load_signing_key(&args.key)?;
-    bundle::write_bundle(&args.out, &evaluation, &config_path, &commit, &signing_key)?;
+    bundle::write_bundle(
+        &args.out,
+        &args.path,
+        &evaluation,
+        &config_path,
+        &commit,
+        &signing_key,
+    )?;
     stdout_line(&format!(
         "Wrote signed proof bundle to {}",
         args.out.display()

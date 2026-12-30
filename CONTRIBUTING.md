@@ -40,3 +40,17 @@ All source extraction belongs in `authproof-parse`. Do not add a parser dependen
 - Comments explain why, not what. No narrating comments.
 - No `.unwrap()` or `.expect()` in non-test code; return structured `thiserror` errors from library crates and `miette` diagnostics from `authproof-cli`.
 - Keep modules under roughly 350 lines where practical and split by responsibility.
+
+## Release dry run (local, publishes nothing)
+
+Release runs only from a pushed `v*` tag; the workflow builds the four target tarballs, checksums, wheels, sdist, and publishes on tag push. To validate release inputs locally without touching any tag, remote, registry, or environment:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --release --locked
+./target/release/authoof --version
+```
+
+The binary version comes from `Cargo.toml` and `crates/authproof-cli/Cargo.toml`; `pyproject.toml` takes its version dynamically from the CLI manifest. `action.yml` downloads `authoof-<target>.tar.gz` plus `checksums.txt` from the GitHub release and verifies SHA-256 before running `authoof check --format sarif`. Do not create or push tags, publish to PyPI, or create GitHub releases as part of a local dry run.

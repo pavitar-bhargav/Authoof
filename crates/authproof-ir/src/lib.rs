@@ -19,4 +19,6 @@ pub use policy::{
     RouteRule, SUPPORTED_POLICY_VERSION, TenantTableRule,
 };
 pub use span::SourceSpan;
-pub use verdict::{CounterExample, EndpointVerdict, VerificationOutcome, VerificationReport};
+pub use verdict::{
+    CounterExample, EndpointVerdict, VerificationOutcome, VerificationReport, Violation,
+};

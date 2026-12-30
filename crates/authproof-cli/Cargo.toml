@@ -1,7 +1,7 @@
 [package]
 name = "authproof-cli"
 description = "Command-line interface, diagnostics, SARIF/HTML reporters, proof bundles, and MCP server"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 
@@ -13,11 +13,10 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-authproof-ir = { version = "0.1.1", path = "../authproof-ir" }
-authproof-parse = { version = "0.1.1", path = "../authproof-parse" }
-authproof-smt = { version = "0.1.1", path = "../authproof-smt" }
+authproof-ir = { version = "0.1.2", path = "../authproof-ir" }
+authproof-parse = { version = "0.1.2", path = "../authproof-parse" }
+authproof-smt = { version = "0.1.2", path = "../authproof-smt" }
 base64 = "0.22.1"
-chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
 clap.workspace = true
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
 hex = "0.4.3"

@@ -23,3 +23,15 @@ General dependency vulnerabilities without a demonstrated impact on Authoof shou
 ## Disclosure
 
 Maintainers will acknowledge the report through the GitHub advisory thread, investigate, and coordinate a fix and disclosure timeline with the reporter. There is no bug bounty program.
+
+## Dependency advisory status
+
+`cargo audit` reports no known vulnerabilities. One transitive dependency is
+currently flagged unmaintained: `unsafe-libyaml` (RUSTSEC-2024-0449), used by
+`serde_yaml` to parse the repository's `authoof.yaml`. No fixed upgrade is
+available, and maintained Serde YAML forks available at this time either
+depend on the same crate or require a newer Rust toolchain than the project
+supports. Policy files are repository-controlled input, not network input,
+and parsing performs no code execution. Replacing the YAML parser is tracked
+in `PROGRESS.md` as follow-up work once a maintained MSRV-compatible parser is
+available.

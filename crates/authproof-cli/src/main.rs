@@ -9,6 +9,7 @@ mod commands;
 mod config;
 mod diff;
 mod error;
+mod fs_safety;
 mod git;
 mod init;
 mod keys;

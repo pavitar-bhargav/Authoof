@@ -151,10 +151,10 @@ impl<'a> SymbolicContext<'a> {
         for required in roles {
             if self.role_id(required).is_some() {
                 for candidate in &self.policy.roles {
-                    if self.role_inherits(candidate, required) {
-                        if let Some(id) = self.role_id(candidate) {
-                            ids.insert(id);
-                        }
+                    if self.role_inherits(candidate, required)
+                        && let Some(id) = self.role_id(candidate)
+                    {
+                        ids.insert(id);
                     }
                 }
             } else if self.allow_other_role {

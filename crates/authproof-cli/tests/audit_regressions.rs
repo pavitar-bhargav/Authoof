@@ -750,7 +750,7 @@ def get_dynamic(
 }
 
 #[test]
-fn cross_file_router_cannot_be_proven_safe() {
+fn cross_file_router_resolves_prefix_and_guard() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("routers.py"),
@@ -779,12 +779,194 @@ app.include_router(
     fs::write(dir.path().join("schema.sql"), BASE_SCHEMA).unwrap();
     let policy = PolicySpec::from_str(BASE_POLICY).unwrap();
     let workspace = parse_workspace(dir.path(), &policy).unwrap();
+    assert_eq!(workspace.endpoints.len(), 1);
+    assert_eq!(workspace.endpoints[0].id, "GET /api/invoices/{invoice_id}");
+    assert_eq!(workspace.endpoints[0].unmodeled_notes.len(), 0);
     let report = verify_workspace(&workspace, &policy).unwrap();
     assert_eq!(report.verdicts.len(), 1);
-    assert_eq!(report.verdicts[0].endpoint_id, "GET /invoices/{invoice_id}");
+    assert_eq!(
+        report.verdicts[0].endpoint_id,
+        "GET /api/invoices/{invoice_id}"
+    );
     let outcome = report.verdicts[0].outcome.clone();
-    assert_not_proven_safe(&outcome);
-    assert_unmodeled_contains(&outcome, "cross-file or dynamic router mounting");
+    assert!(
+        matches!(outcome, VerificationOutcome::ProvenSafe),
+        "cross-file router with auth dependency and no data access should be proven safe, got {outcome:?}"
+    );
+}
+
+#[test]
+#[expect(clippy::too_many_lines, reason = "inline multi-file fixture")]
+fn cross_file_database_endpoints_flow_through_full_z3_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("routers")).unwrap();
+    fs::write(dir.path().join("routers/__init__.py"), "").unwrap();
+    fs::write(
+        dir.path().join("models.py"),
+        "\
+from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
+
+
+class User(Base):
+    __tablename__ = \"users\"
+
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, nullable=False)
+    role = Column(String, nullable=False)
+
+
+class Invoice(Base):
+    __tablename__ = \"invoices\"
+
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, nullable=False)
+    owner_id = Column(Integer, nullable=False)
+    status = Column(String, nullable=False)
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("app.py"),
+        "\
+from fastapi import Depends, FastAPI, Header, HTTPException
+from models import User
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+from routers.invoices import router as invoices_router
+
+engine = create_engine(\"postgresql+psycopg://app_user:secret@localhost/app\")
+SessionLocal = sessionmaker(bind=engine, autoflush=False)
+
+TOKENS = {
+    \"member-token\": User(id=1, org_id=10, role=\"member\"),
+    \"admin-token\": User(id=2, org_id=10, role=\"admin\"),
+}
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def get_current_user(authorization: str = Header(...)) -> User:
+    user = TOKENS.get(authorization.removeprefix(\"Bearer \"))
+    if user is None:
+        raise HTTPException(status_code=401, detail=\"Invalid token\")
+    return user
+
+
+app = FastAPI()
+app.include_router(
+    invoices_router,
+    prefix=\"/api\",
+    dependencies=[Depends(get_current_user)],
+)
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("routers/invoices.py"),
+        "\
+from fastapi import APIRouter, Depends
+from app import get_current_user, get_db
+from models import Invoice, User
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+router = APIRouter(prefix=\"/invoices\")
+
+
+@router.get(\"/{invoice_id}\")
+def get_invoice(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return db.execute(
+        select(Invoice).where(
+            Invoice.id == invoice_id,
+            Invoice.org_id == user.org_id,
+            Invoice.owner_id == user.id,
+        )
+    ).all()
+
+
+@router.get(\"/unsafe/{invoice_id}\")
+def get_invoice_unsafe(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return db.execute(select(Invoice).where(Invoice.id == invoice_id)).all()
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("schema.sql"),
+        "\
+CREATE TABLE users (
+    id SERIAL PRIMARY KEY,
+    org_id INTEGER NOT NULL,
+    role TEXT NOT NULL
+);
+
+CREATE TABLE invoices (
+    id SERIAL PRIMARY KEY,
+    org_id INTEGER NOT NULL,
+    owner_id INTEGER NOT NULL,
+    status TEXT NOT NULL
+);
+",
+    )
+    .unwrap();
+    let policy = PolicySpec::from_str(BASE_POLICY).unwrap();
+    let workspace = parse_workspace(dir.path(), &policy).unwrap();
+    let mut ids: Vec<_> = workspace
+        .endpoints
+        .iter()
+        .map(|endpoint| endpoint.id.clone())
+        .collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        vec![
+            "GET /api/invoices/unsafe/{invoice_id}",
+            "GET /api/invoices/{invoice_id}",
+        ]
+    );
+    for endpoint in &workspace.endpoints {
+        assert!(
+            endpoint.unmodeled_notes.is_empty(),
+            "cross-file endpoint {} must not carry parse notes: {:?}",
+            endpoint.id,
+            endpoint.unmodeled_notes
+        );
+        assert_eq!(endpoint.accesses.len(), 1, "endpoint {}", endpoint.id);
+        assert_eq!(endpoint.accesses[0].table, "invoices");
+    }
+    let report = verify_workspace(&workspace, &policy).unwrap();
+    assert_eq!(report.verdicts.len(), 2);
+    for verdict in &report.verdicts {
+        match verdict.endpoint_id.as_str() {
+            "GET /api/invoices/{invoice_id}" => assert!(
+                matches!(verdict.outcome, VerificationOutcome::ProvenSafe),
+                "scoped cross-file query should be proven safe, got {:?}",
+                verdict.outcome
+            ),
+            "GET /api/invoices/unsafe/{invoice_id}" => assert!(
+                matches!(verdict.outcome, VerificationOutcome::ProvenViolation { .. }),
+                "unscoped cross-file query should be a proven violation, got {:?}",
+                verdict.outcome
+            ),
+            other => panic!("unexpected endpoint id: {other}"),
+        }
+    }
 }
 
 #[test]

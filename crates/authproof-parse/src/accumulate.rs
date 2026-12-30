@@ -4,52 +4,34 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-use authproof_ir::{EndpointIr, PolicySpec, SourceSpan, TableSchema, WorkspaceIr};
+use authproof_ir::{EndpointIr, SourceSpan, TableSchema, WorkspaceIr};
 
 use crate::python;
 use crate::sql::{
     self, FunctionChange, FunctionIdentity, PolicyChange, SqlExtraction, TableDelta, TableEvent,
     args_may_overlap,
 };
-use crate::{ParseError, SourceFile, SourceKind};
+use crate::{ParseError, SourceFile};
 
 #[derive(Default)]
 pub(crate) struct FileExtraction {
-    endpoints: Vec<python::ExtractedEndpoint>,
-    router_notes: Vec<String>,
     tables: Vec<TableDelta>,
     function_changes: Vec<FunctionChange>,
 }
 
-pub(crate) fn extract_file(
-    file: &SourceFile,
-    policy: &PolicySpec,
-) -> Result<FileExtraction, ParseError> {
+pub(crate) fn extract_sql_file(file: &SourceFile) -> Result<FileExtraction, ParseError> {
     let source = fs::read_to_string(&file.full).map_err(|source| ParseError::Io {
         path: file.full.clone(),
         source,
     })?;
-    match file.kind {
-        SourceKind::Python => {
-            let extraction = python::extract_file_detailed(&file.relative, &source, policy)?;
-            Ok(FileExtraction {
-                endpoints: extraction.endpoints,
-                router_notes: extraction.unresolved_includes,
-                ..FileExtraction::default()
-            })
-        }
-        SourceKind::Sql => {
-            let SqlExtraction {
-                tables,
-                function_changes,
-            } = sql::extract_file(&file.relative, &source)?;
-            Ok(FileExtraction {
-                tables,
-                function_changes,
-                ..FileExtraction::default()
-            })
-        }
-    }
+    let SqlExtraction {
+        tables,
+        function_changes,
+    } = sql::extract_file(&file.relative, &source)?;
+    Ok(FileExtraction {
+        tables,
+        function_changes,
+    })
 }
 
 #[derive(Default)]
@@ -68,9 +50,14 @@ impl Accumulator {
         self.schema_notes.push(note);
     }
 
-    pub(crate) fn add(&mut self, extraction: FileExtraction, in_migrations: bool) {
-        self.endpoints.extend(extraction.endpoints);
+    pub(crate) fn add_python(&mut self, extraction: python::ProjectExtraction) {
+        for endpoints in extraction.endpoints.into_values() {
+            self.endpoints.extend(endpoints);
+        }
         self.router_notes.extend(extraction.router_notes);
+    }
+
+    pub(crate) fn add(&mut self, extraction: FileExtraction, in_migrations: bool) {
         let objects = if in_migrations {
             &mut self.migration_objects
         } else {
@@ -178,9 +165,9 @@ impl Accumulator {
         self.router_notes.sort();
         self.router_notes.dedup();
         if !self.router_notes.is_empty() {
-            // A router included from another module cannot be resolved from
-            // per-file syntax, so every router-backed endpoint is conservatively
-            // left unmodeled until cross-file resolution exists.
+            // Why: an unresolved or cyclic include_router leaves the mounted
+            // prefix and dependencies unknown, so every router-backed endpoint
+            // outside that resolved prefix must stay unmodeled.
             for extracted in &mut self.endpoints {
                 if !extracted.router_backed {
                     continue;

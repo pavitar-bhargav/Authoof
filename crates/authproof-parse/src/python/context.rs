@@ -7,7 +7,7 @@ use authproof_ir::PolicySpec;
 use tree_sitter::Node;
 
 use super::ast;
-use super::service::{self, ServiceInfo};
+use super::project::{AliasInfo, FunctionExport, ProjectIndex};
 
 /// One parsed Python module and the symbols needed to analyze its route handlers.
 pub(crate) struct ModuleCtx<'a> {
@@ -18,11 +18,18 @@ pub(crate) struct ModuleCtx<'a> {
     pub models: HashMap<String, String>,
     /// Pydantic request-body class names.
     pub body_models: HashSet<String>,
-    /// Top-level functions eligible for one-hop helper resolution.
+    /// Top-level functions defined in this module, filtered to unambiguous exports.
     pub functions: HashMap<String, Node<'a>>,
+    /// Functions imported from other modules, resolvable for one-hop calls.
+    pub external_functions: HashMap<String, FunctionExport>,
+    /// Resolved `Annotated[...]` aliases in scope.
+    pub aliases: HashMap<String, AliasInfo>,
+    /// Local names bound to imported modules by `import` or submodule imports.
+    pub module_aliases: HashMap<String, PathBuf>,
     pub session_factories: HashMap<String, bool>,
     pub session_functions: HashSet<String>,
     pub service_functions: HashSet<String>,
+    pub project: Option<&'a ProjectIndex>,
 }
 
 impl ModuleCtx<'_> {
@@ -32,20 +39,58 @@ impl ModuleCtx<'_> {
     }
 }
 
-/// Build module-level context from a parsed Python syntax tree.
-pub(crate) fn build<'a>(
+/// Build module-level context from a parsed Python syntax tree and project exports.
+pub(crate) fn build_with_project<'a>(
     root: Node<'a>,
     source: &'a str,
     file: PathBuf,
     policy: &'a PolicySpec,
+    project: &'a ProjectIndex,
 ) -> ModuleCtx<'a> {
-    let (models, body_models) = collect_classes(root, source);
-    let functions = collect_functions(root, source);
-    let ServiceInfo {
-        session_factories,
-        session_functions,
-        service_functions,
-    } = service::analyze(root, source, &functions);
+    let local_nodes = collect_functions(root, source);
+    let mut models = HashMap::new();
+    let mut body_models = HashSet::new();
+    let mut functions = HashMap::new();
+    let mut external_functions = HashMap::new();
+    let mut aliases = HashMap::new();
+    let mut module_aliases = HashMap::new();
+    let mut session_factories = HashMap::new();
+    let mut session_functions = HashSet::new();
+    let mut service_functions = HashSet::new();
+    if let Some(exports) = project.exports(&file) {
+        for (name, symbol) in &exports.symbols {
+            if let Some(table) = &symbol.model {
+                models.insert(name.clone(), table.clone());
+            }
+            if symbol.body {
+                body_models.insert(name.clone());
+            }
+            if let Some(alias) = &symbol.alias {
+                aliases.insert(name.clone(), alias.clone());
+            }
+            if let Some(module) = &symbol.module {
+                module_aliases.insert(name.clone(), module.clone());
+            }
+            if let Some(uses_service_role) = symbol.session_factory {
+                session_factories.insert(name.clone(), uses_service_role);
+            }
+            if symbol.session_function {
+                session_functions.insert(name.clone());
+            }
+            if symbol.service_function {
+                service_functions.insert(name.clone());
+            }
+            if let Some(function) = &symbol.function {
+                if function.file == file {
+                    if let Some(node) = local_nodes.get(&function.name) {
+                        functions.insert(name.clone(), *node);
+                    }
+                } else {
+                    external_functions.insert(name.clone(), function.clone());
+                }
+            }
+        }
+    }
     ModuleCtx {
         source,
         file,
@@ -53,13 +98,20 @@ pub(crate) fn build<'a>(
         models,
         body_models,
         functions,
+        external_functions,
+        aliases,
+        module_aliases,
         session_factories,
         session_functions,
         service_functions,
+        project: Some(project),
     }
 }
 
-fn collect_classes(root: Node<'_>, source: &str) -> (HashMap<String, String>, HashSet<String>) {
+pub(crate) fn collect_classes(
+    root: Node<'_>,
+    source: &str,
+) -> (HashMap<String, String>, HashSet<String>) {
     let mut models = HashMap::new();
     let mut body_models = HashSet::new();
     let mut cursor = root.walk();
@@ -113,16 +165,17 @@ fn find_tablename(body: Node<'_>, source: &str) -> Option<String> {
         let Some(right) = child.child_by_field_name("right") else {
             return;
         };
-        if left.kind() == "identifier" && ast::text(left, source) == "__tablename__" {
-            if let Some(value) = ast::string_literal(right, source) {
-                table = Some(value);
-            }
+        if left.kind() == "identifier"
+            && ast::text(left, source) == "__tablename__"
+            && let Some(value) = ast::string_literal(right, source)
+        {
+            table = Some(value);
         }
     });
     table
 }
 
-fn collect_functions<'a>(root: Node<'a>, source: &str) -> HashMap<String, Node<'a>> {
+pub(crate) fn collect_functions<'a>(root: Node<'a>, source: &str) -> HashMap<String, Node<'a>> {
     let mut functions = HashMap::new();
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
@@ -135,10 +188,10 @@ fn collect_functions<'a>(root: Node<'a>, source: &str) -> HashMap<String, Node<'
         } else {
             None
         };
-        if let Some(function) = function {
-            if let Some(name_node) = function.child_by_field_name("name") {
-                functions.insert(ast::text(name_node, source).to_string(), function);
-            }
+        if let Some(function) = function
+            && let Some(name_node) = function.child_by_field_name("name")
+        {
+            functions.insert(ast::text(name_node, source).to_string(), function);
         }
     }
     functions

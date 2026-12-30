@@ -35,7 +35,7 @@ tenant-isolation
   help: Scope the query by the tenant column using the authenticated user's tenant id (for example
         `.where(Invoice.org_id == user.org_id)`) and never trust a tenant id from request input.
 
-Proven Safe (UNSAT): 0 | Violations (SAT): 1 | Unmodeled: 0 | Time: 7ms
+Proven Safe (UNSAT): 0 | Violations (SAT): 1 | Unmodeled: 0 | Time: 7ms (parse 2ms, verify 5ms)
 ```
 
 The counter-example is a Z3 model of a real unauthorized access: a `member` belonging to org `1` reads an invoice owned by org `2`.
@@ -44,22 +44,23 @@ The counter-example is a Z3 model of a real unauthorized access: a `member` belo
 
 Prerequisite: `z3` must be on `PATH` (`brew install z3` on macOS, `sudo apt-get install z3` on Debian/Ubuntu, or a release binary from [Z3Prover/z3](https://github.com/Z3Prover/z3/releases)).
 
-```sh
-# Draft a policy from the existing routes, tables, roles, and guards.
-uvx authoof init .
+Install the CLI (Rust 1.88+ for source builds):
 
-# Verify against it.
-uvx authoof check .
+```sh
+# From a source checkout (always matches the code you are reviewing):
+cargo install --path crates/authproof-cli
+
+# Or, from a published release:
+# uvx authoof --version
+# pip install authoof
 ```
 
-Or install the binary:
+Then draft a policy from the existing routes, tables, roles, and guards, review
+it as described below, and verify against it:
 
 ```sh
-pip install authoof
-# or, from source:
-cargo install --path crates/authproof-cli
-# or, from GitHub:
-cargo install --git https://github.com/pavitar-bhargav/Authoof.git --bin authoof
+authoof init .
+authoof check .
 ```
 
 `authoof` discovers `<project>/authoof.yaml` by default. Repositories that still have the legacy `authproof.yaml` continue to work without changes unless `authoof.yaml` is also present. An explicit `--config` path is resolved relative to the current working directory.
@@ -88,7 +89,8 @@ authoof check . --format sarif           # SARIF 2.1.0 for code scanning
 authoof check . --strict-unmodeled       # fail if anything could not be modeled
 authoof check . --dump-smt out/smt/      # inspect the exact SMT-LIB2 sent to Z3
 authoof check . --emit-tests out/tests/  # generate pytest regressions for violations
-authoof baseline .                       # suppress existing violations in a baseline
+authoof baseline .                       # record existing violations in .authoof-baseline.json
+authoof check . --baseline .authoof-baseline.json  # suppress recorded violations
 authoof report . --out report.html       # self-contained permissions matrix
 ```
 
@@ -108,7 +110,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: pavitar-bhargav/Authoof@v0.1.1
+      - uses: pavitar-bhargav/Authoof@v0.1.2
         with:
           path: .
           config: authoof.yaml
@@ -161,12 +163,43 @@ authoof verify-bundle "$HOME/.authoof/compliance.authoof.json" --public-key "$HO
 **What it does not prove.**
 
 - It is not a general-purpose SAST tool. It does not check SQL injection, XSS, authentication implementation, secrets, or business logic outside the policy's role and tenant predicates.
-- It models the supported adapter surface: Python `FastAPI` routes (decorators, `APIRouter` prefixes, dependencies, guards), `SQLAlchemy` queries (`Query`/`select`/`update`/`delete`), and SQL files parsed with `sqlparser` (schemas, migrations, PostgreSQL RLS policies and policy/function alterations). Other languages, frameworks, and unreachable/unsupported ORM patterns are not silently accepted; they appear as `Unmodeled` when encountered on a discovered endpoint.
-- Router mounts are resolved within the declaring module, including repeated mounts of the same router with different prefixes or dependencies. When a module imports and mounts a router from another file (for example `from routers import router as invoice_router; app.include_router(invoice_router, prefix="/api")`) or computes mounts dynamically, the include cannot be modeled statically: every router-backed endpoint in the workspace is reported as `Unmodeled` rather than assumed mounted or unmounted.
-- Dynamic SQL, unresolved helper indirection beyond the supported analysis, opaque filters, and solver timeouts are `Unmodeled` — never counted as `ProvenSafe`. Summary output always accounts for them separately; pass `--strict-unmodeled` in CI to fail on any of them.
-- The proof is as accurate as the declared policy. Tables or routes omitted from `authoof.yaml`, wrong tenant columns, or misconfigured exemptions are outside what Z3 checks. `authoof init` drafts a starting point; review it.
+- It models the supported adapter surface: Python `FastAPI` decorated routes at any nesting depth (including inside `create_app()` factories and class methods when the receiver is a simple app/router identifier), `APIRouter` prefixes/router dependencies and guards, `SQLAlchemy` queries (`Query`/`select`/`update`/`delete`), and SQL files parsed with `sqlparser` (schemas, migrations, PostgreSQL RLS policies and policy/function alterations). Imperative registration (`add_api_route`, `add_route`, `add_api_websocket_route`, `add_websocket_route`), `@*.websocket` handlers, and decorators on non-identifier receivers are surfaced as `Unmodeled` with a reason instead of being ignored. Other languages, frameworks, and unsupported ORM patterns are likewise not silently accepted; they appear as `Unmodeled` when encountered on a discovered endpoint.
+- Project-local structure is resolved across files: `APIRouter` modules imported and mounted with `include_router` (including `create_app()` factories and repeated mounts with different prefixes or dependencies), `Annotated` dependency aliases, SQLAlchemy/SQLModel classes imported from sibling modules, and one-hop service/CRUD helper calls with traceable filters and field provenance. When an endpoint raises more than one rule violation, all of them are reported in one run.
+- Dynamic router registration, computed prefixes/guards, ambiguous or unresolved imports, call chains deeper than one hop, dynamic SQL, opaque filters, unsupported custom invariants, and solver timeouts are `Unmodeled` — never counted as `ProvenSafe`. Summary output always accounts for them separately; pass `--strict-unmodeled` in CI to fail on any of them.
+- The proof is as accurate as the declared policy. Tables or routes omitted from `authoof.yaml`, wrong tenant columns, or misconfigured exemptions are outside what Z3 checks. `authoof init` drafts a starting point from discovered code: roles come only from literal role guards/checks, unguarded routes conservatively require every known role (which can be overly strict or reduce to only `admin`), and detected RLS GUCs are commented hints only. Review the draft — especially route requirements and `trusted_session_gucs` — before relying on it in CI.
 - RLS policies that target specific database roles (`CREATE POLICY ... TO role`) are reported as `Unmodeled`; only policies applying to `PUBLIC` (all roles) are modeled. The verifier also assumes the application's database role is not the table owner, because PostgreSQL lets table owners bypass row-level security unless `FORCE ROW LEVEL SECURITY` is set (`rls_forced` is parsed into the IR but owner-bypass semantics are not modeled).
 - Runtime semantics not represented in the IR (database triggers, application middleware outside the analyzed route graph, serialization, concurrency) are outside the model. Z3 reasons over the encoded authorization predicates, not over a full execution of the Python interpreter or database.
+
+### Row-level security and session GUCs
+
+Authoof models PostgreSQL RLS policies from SQL files. When a policy predicate or query filter reads a session GUC such as `current_setting('app.org_id')`, Authoof must know where that value comes from:
+
+- If the route handler assigns it with `SET`/`SET LOCAL` or `set_config(...)` from an authenticated user attribute, Authoof tracks the binding automatically and lowers the GUC to that symbolic value.
+- If connection middleware or pool setup assigns it outside the handler, declare the setting explicitly:
+
+```yaml
+trusted_session_gucs:
+  - app.org_id
+```
+
+Trusting a GUC is an explicit security assertion: Authoof treats it as the authenticated user's tenant id (`user.org_id`) on every modeled endpoint. Add a name only after confirming middleware sets it from a verified session identity — never from request bodies, query strings, path parameters, or unvalidated headers. A request-controlled GUC can bypass tenant isolation even though the verifier sees a valid-looking policy.
+
+If an RLS policy references a GUC that is neither handler-bound nor listed, endpoints touching that table are reported as `Unmodeled` with the setting name in the reason. `authoof init` prints and comments detected RLS GUC names as a hint but never enables `trusted_session_gucs` automatically.
+
+### When an endpoint is `Unmodeled`
+
+`Unmodeled` is a finding to resolve, not a pass. To act on it:
+
+1. Read the reason: human output prints it under "could not be modeled soundly"; JSON includes `unmodeled_reason`.
+2. Reshape the code into a form the analyzer can model soundly:
+   - Replace raw `text("...")` / f-string SQL with SQLAlchemy `select`/`update`/`delete` expressions.
+   - Replace computed router prefixes or dependency lists with literal `include_router(..., prefix="/api")` calls and explicit imports.
+   - Replace opaque filter helpers with inline comparisons on model columns using the caller's tenant id (for example `.where(Invoice.org_id == user.org_id)`).
+   - Make imports unambiguous so cross-file model, dependency, and router resolution has exactly one target.
+   - For an RLS GUC referenced by `current_setting(...)`, bind it in the handler from the authenticated user, or add it to `trusted_session_gucs` only after verifying that connection middleware sets it from the authenticated session (see [Row-level security and session GUCs](#row-level-security-and-session-gucs)).
+   - Register routes with decorated handlers on a simple app/router identifier; imperative registration and websocket routes require manual review until supported.
+3. Inspect the generated constraints with `authoof check . --dump-smt out/smt/` and the counter-example or reason in `--format json`.
+4. Enforce a clean baseline over time with `--strict-unmodeled` in CI. Authoof never lets a policy or comment force an `Unmodeled` endpoint to `ProvenSafe`.
 
 ## Architecture
 

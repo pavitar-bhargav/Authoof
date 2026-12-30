@@ -14,7 +14,7 @@ mod sql;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use authproof_ir::{PolicySpec, WorkspaceIr};
 use rayon::prelude::*;
@@ -25,7 +25,7 @@ pub use discover::{
     DiscoveredRoute, DiscoveredTable, ProjectDiscovery, TableSource, discover_project,
 };
 
-use crate::accumulate::{Accumulator, FileExtraction, extract_file};
+use crate::accumulate::{Accumulator, FileExtraction, extract_sql_file};
 
 /// Options controlling workspace discovery.
 #[derive(Debug, Clone)]
@@ -131,14 +131,14 @@ pub fn parse_workspace_with_options(
     options: &ParseOptions,
 ) -> Result<WorkspaceIr, ParseError> {
     let mut files = discover_files(root, options)?;
-    extract_files(&mut files, policy)
+    extract_files(&mut files, policy, None)
 }
 
 /// Parse one Python file together with every SQL schema file under `root`.
 ///
-/// Unrelated Python files are skipped, so this supports fast incremental
-/// verification of a single edited file while keeping the schema context that
-/// governs its tables.
+/// Unrelated Python files are read as cross-file import and router context but
+/// do not emit endpoints, so this supports fast incremental verification of a
+/// single edited file while keeping the schema context that governs its tables.
 pub fn parse_file_with_schemas(
     root: &Path,
     file: &Path,
@@ -157,23 +157,60 @@ pub fn parse_file_with_schemas_with_options(
     let target = target_source_file(root, file)?;
     let mut files: Vec<SourceFile> = discover_files(root, options)?
         .into_iter()
-        .filter(|candidate| {
-            matches!(candidate.kind, SourceKind::Sql) && candidate.relative != target.relative
-        })
+        .filter(|candidate| candidate.relative != target.relative)
         .collect();
+    let emit_only = target.relative.clone();
     files.push(target);
-    extract_files(&mut files, policy)
+    extract_files(&mut files, policy, Some(&emit_only))
 }
 
-fn extract_files(files: &mut [SourceFile], policy: &PolicySpec) -> Result<WorkspaceIr, ParseError> {
+fn extract_files(
+    files: &mut [SourceFile],
+    policy: &PolicySpec,
+    emit_only: Option<&Path>,
+) -> Result<WorkspaceIr, ParseError> {
     files.sort_by(compare_source_files);
     let ordering_note = migration_ordering_note(files);
-    let results: Vec<Result<FileExtraction, ParseError>> = files
-        .par_iter()
-        .map(|file| extract_file(file, policy))
+    let sql_files: Vec<&SourceFile> = files
+        .iter()
+        .filter(|file| matches!(file.kind, SourceKind::Sql))
         .collect();
+    let sql_results: Vec<Result<FileExtraction, ParseError>> = sql_files
+        .par_iter()
+        .map(|file| extract_sql_file(file))
+        .collect();
+    let python_files: Vec<&SourceFile> = files
+        .iter()
+        .filter(|file| matches!(file.kind, SourceKind::Python))
+        .collect();
+    let python_results: Vec<Result<python::ModuleInput, ParseError>> = python_files
+        .par_iter()
+        .map(|file| read_python_module(file))
+        .collect();
+    let mut inputs = Vec::with_capacity(python_files.len());
+    for (file, result) in python_files.iter().zip(python_results) {
+        match result {
+            Ok(input) => inputs.push(input),
+            Err(error) => {
+                let is_target = emit_only.is_some_and(|target| target == file.relative);
+                if emit_only.is_none() || is_target {
+                    return Err(error);
+                }
+                // Why: single-file verification uses unrelated modules only as
+                // context, so a broken context file must not fail the target;
+                // its symbols stay unresolved and dependent routes stay unmodeled.
+                inputs.push(python::ModuleInput {
+                    relative: file.relative.clone(),
+                    source: String::new(),
+                    tree: None,
+                });
+            }
+        }
+    }
+    let python_extraction = python::extract_project(inputs, policy, emit_only);
     let mut accumulator = Accumulator::default();
-    for (file, result) in files.iter().zip(results) {
+    accumulator.add_python(python_extraction);
+    for (file, result) in sql_files.iter().zip(sql_results) {
         accumulator.add(result?, in_migrations_path(&file.relative));
     }
     if let Some(note) = ordering_note {
@@ -182,36 +219,21 @@ fn extract_files(files: &mut [SourceFile], policy: &PolicySpec) -> Result<Worksp
     Ok(accumulator.finish())
 }
 
+fn read_python_module(file: &SourceFile) -> Result<python::ModuleInput, ParseError> {
+    let source = fs::read_to_string(&file.full).map_err(|source| ParseError::Io {
+        path: file.full.clone(),
+        source,
+    })?;
+    let tree = python::parse_tree(&file.relative, &source)?;
+    Ok(python::ModuleInput {
+        relative: file.relative.clone(),
+        source,
+        tree: Some(tree),
+    })
+}
+
 fn target_source_file(root: &Path, file: &Path) -> Result<SourceFile, ParseError> {
-    let normalized_root = normalize_lexical(root);
-    let joined = if file.is_absolute() {
-        file.to_path_buf()
-    } else {
-        normalized_root.join(file)
-    };
-    let full = normalize_lexical(&joined);
-    let (full, relative) = if let Ok(relative) = full.strip_prefix(&normalized_root) {
-        let relative = normalize_lexical(relative);
-        (full, relative)
-    } else {
-        let canonical_root = fs::canonicalize(root).map_err(|source| ParseError::Io {
-            path: root.to_path_buf(),
-            source,
-        })?;
-        let canonical_file = fs::canonicalize(&full).map_err(|source| ParseError::Io {
-            path: full.clone(),
-            source,
-        })?;
-        let relative = canonical_file
-            .strip_prefix(&canonical_root)
-            .map(Path::to_path_buf)
-            .map_err(|_| ParseError::OutsideRoot {
-                path: file.to_path_buf(),
-                root: root.to_path_buf(),
-            })?;
-        (canonical_file, normalize_lexical(&relative))
-    };
-    let is_python = relative
+    let is_python = file
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("py"));
@@ -220,25 +242,33 @@ fn target_source_file(root: &Path, file: &Path) -> Result<SourceFile, ParseError
             path: file.to_path_buf(),
         });
     }
+    let joined = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        root.join(file)
+    };
+    // Why: canonicalize before the containment check so a symlink inside the
+    // workspace cannot point `parse_file_with_schemas` at a file outside it.
+    let canonical_root = fs::canonicalize(root).map_err(|source| ParseError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    let full = fs::canonicalize(&joined).map_err(|source| ParseError::Io {
+        path: joined,
+        source,
+    })?;
+    let relative = full
+        .strip_prefix(&canonical_root)
+        .map(Path::to_path_buf)
+        .map_err(|_| ParseError::OutsideRoot {
+            path: file.to_path_buf(),
+            root: root.to_path_buf(),
+        })?;
     Ok(SourceFile {
         relative,
         full,
         kind: SourceKind::Python,
     })
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
 }
 
 #[derive(Debug, Clone, Copy)]

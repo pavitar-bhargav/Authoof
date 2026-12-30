@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -238,10 +238,29 @@ impl IrCache {
             serde_json::to_string_pretty(&document).map_err(|error| CacheError::Serialization {
                 message: error.to_string(),
             })?;
+        reject_symlink(path).map_err(|source| CacheError::Write {
+            path: path.to_path_buf(),
+            source,
+        })?;
         fs::write(path, format!("{json}\n")).map_err(|source| CacheError::Write {
             path: path.to_path_buf(),
             source,
         })
+    }
+}
+
+fn reject_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to write cache through symlink `{}`",
+                path.display()
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 

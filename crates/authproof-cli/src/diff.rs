@@ -14,6 +14,10 @@ use crate::git::run_git;
 /// An endpoint is affected when its source file changed, when a data-access
 /// source file changed, when the schema file of a table it touches changed, or
 /// when the policy configuration changed (in which case every endpoint is checked).
+/// Any changed Python or SQL file outside those recorded spans may alter resolved
+/// models, guards, or helpers for every endpoint, so verification conservatively
+/// falls back to the full workspace instead of skipping endpoints soundness cannot
+/// prove unaffected.
 pub fn filter_workspace_for_diff(
     root: &Path,
     config_path: &Path,
@@ -48,6 +52,9 @@ pub fn filter_workspace_for_diff(
         .iter()
         .map(|table| (table.name.clone(), canonical_root.join(&table.span.file)))
         .collect();
+    if has_unscoped_source_change(&changed, &canonical_root, workspace) {
+        return Ok(());
+    }
     let mut affected = Vec::new();
     for (index, endpoint) in workspace.endpoints.iter().enumerate() {
         let endpoint_changed = changed.contains(&canonical_root.join(&endpoint.span.file));
@@ -68,6 +75,41 @@ pub fn filter_workspace_for_diff(
         keep
     });
     Ok(())
+}
+
+fn has_unscoped_source_change(
+    changed: &HashSet<PathBuf>,
+    canonical_root: &Path,
+    workspace: &WorkspaceIr,
+) -> bool {
+    let known_paths: HashSet<PathBuf> = workspace
+        .endpoints
+        .iter()
+        .flat_map(|endpoint| {
+            std::iter::once(endpoint.span.file.as_path()).chain(
+                endpoint
+                    .accesses
+                    .iter()
+                    .map(|access| access.span.file.as_path()),
+            )
+        })
+        .chain(
+            workspace
+                .tables
+                .iter()
+                .map(|table| table.span.file.as_path()),
+        )
+        .map(|file| canonical_root.join(file))
+        .collect();
+    changed.iter().any(|path| {
+        path.starts_with(canonical_root) && is_modeled_source(path) && !known_paths.contains(path)
+    })
+}
+
+fn is_modeled_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "py" | "sql"))
 }
 
 fn repo_root(root: &Path) -> Result<PathBuf, CliError> {

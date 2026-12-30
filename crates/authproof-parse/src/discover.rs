@@ -8,12 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use authproof_ir::{AuthGuard, HttpMethod, PolicySpec, SUPPORTED_POLICY_VERSION};
+use authproof_ir::{
+    AuthGuard, FieldRef, HttpMethod, PolicySpec, Predicate, SUPPORTED_POLICY_VERSION,
+};
 use tree_sitter::Node;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::python::{self, ast};
-use crate::sql::{self, TableEvent};
+use crate::sql::{self, PolicyChange, TableEvent};
 use crate::{ParseError, ParseOptions};
 
 const TENANT_COLUMNS: &[&str] = &[
@@ -41,6 +43,9 @@ pub struct DiscoveredRoute {
     pub path: String,
     pub handler_name: String,
     pub guards: Vec<AuthGuard>,
+    /// Reasons this route could not be modeled soundly; callers must not
+    /// draft authoritative policy rules for it.
+    pub notes: Vec<String>,
     pub file: PathBuf,
     pub line: usize,
 }
@@ -62,6 +67,12 @@ pub struct ProjectDiscovery {
     pub routes: Vec<DiscoveredRoute>,
     pub tables: Vec<DiscoveredTable>,
     pub roles: Vec<String>,
+    /// Workspace-level router mounting and dynamic include notes.
+    pub router_notes: Vec<String>,
+    /// Session GUC names referenced by SQL RLS policy predicates, sorted.
+    ///
+    /// These are hints for policy drafting only; detection never trusts a GUC.
+    pub rls_gucs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +99,7 @@ pub fn discover_project(root: &Path) -> Result<ProjectDiscovery, ParseError> {
     let files = collect_files(root)?;
     let mut roles = BTreeSet::new();
     let mut models: BTreeMap<String, TableAccumulator> = BTreeMap::new();
+    let mut rls_gucs = BTreeSet::new();
     for file in files
         .iter()
         .filter(|file| matches!(file.kind, SourceKind::Python))
@@ -126,13 +138,14 @@ pub fn discover_project(root: &Path) -> Result<ProjectDiscovery, ParseError> {
                         entry.rls_enabled = false;
                     }
                     TableEvent::SetRlsEnabled(enabled) => entry.rls_enabled = enabled,
-                    TableEvent::SetRlsForced(_) | TableEvent::Policy(_) => {}
+                    TableEvent::SetRlsForced(_) => {}
+                    TableEvent::Policy(change) => collect_policy_gucs(&change, &mut rls_gucs),
                 }
             }
         }
     }
 
-    let routes = discover_routes(&files, &roles)?;
+    let (routes, router_notes) = discover_routes(&files, &roles)?;
     let tables = models
         .into_iter()
         .map(|(name, accumulator)| DiscoveredTable {
@@ -155,7 +168,58 @@ pub fn discover_project(root: &Path) -> Result<ProjectDiscovery, ParseError> {
         routes,
         tables,
         roles: roles.into_iter().collect(),
+        router_notes,
+        rls_gucs: rls_gucs.into_iter().collect(),
     })
+}
+
+fn collect_policy_gucs(change: &PolicyChange, names: &mut BTreeSet<String>) {
+    match change {
+        PolicyChange::Upsert(policy) => {
+            if let Some(predicate) = policy.using_expr.as_ref() {
+                collect_predicate_gucs(predicate, names);
+            }
+            if let Some(predicate) = policy.with_check_expr.as_ref() {
+                collect_predicate_gucs(predicate, names);
+            }
+        }
+        PolicyChange::Alter {
+            using_expr,
+            with_check_expr,
+            ..
+        } => {
+            if let Some(predicate) = using_expr.as_ref() {
+                collect_predicate_gucs(predicate, names);
+            }
+            if let Some(predicate) = with_check_expr.as_ref() {
+                collect_predicate_gucs(predicate, names);
+            }
+        }
+        PolicyChange::Remove { .. } | PolicyChange::Rename { .. } => {}
+    }
+}
+
+fn collect_predicate_gucs(predicate: &Predicate, names: &mut BTreeSet<String>) {
+    match predicate {
+        Predicate::Eq(left, right) | Predicate::Neq(left, right) => {
+            collect_field_guc(left, names);
+            collect_field_guc(right, names);
+        }
+        Predicate::In(field, _) => collect_field_guc(field, names),
+        Predicate::And(items) | Predicate::Or(items) => {
+            for item in items {
+                collect_predicate_gucs(item, names);
+            }
+        }
+        Predicate::Not(inner) => collect_predicate_gucs(inner, names),
+        Predicate::Const(_) | Predicate::Opaque(_) => {}
+    }
+}
+
+fn collect_field_guc(field: &FieldRef, names: &mut BTreeSet<String>) {
+    if let FieldRef::Guc(name) = field {
+        names.insert(name.clone());
+    }
 }
 
 fn collect_files(root: &Path) -> Result<Vec<SourceFile>, ParseError> {
@@ -225,12 +289,8 @@ fn read_source(file: &SourceFile) -> Result<String, ParseError> {
 fn discover_routes(
     files: &[SourceFile],
     discovered_roles: &BTreeSet<String>,
-) -> Result<Vec<DiscoveredRoute>, ParseError> {
-    let roles: Vec<String> = if discovered_roles.is_empty() {
-        vec!["member".to_string()]
-    } else {
-        discovered_roles.iter().cloned().collect()
-    };
+) -> Result<(Vec<DiscoveredRoute>, Vec<String>), ParseError> {
+    let roles: Vec<String> = discovered_roles.iter().cloned().collect();
     let policy = PolicySpec {
         version: SUPPORTED_POLICY_VERSION,
         admin_role: roles
@@ -245,19 +305,44 @@ fn discover_routes(
         custom_guards: Vec::new(),
         trusted_session_gucs: Vec::new(),
     };
-    let mut routes = Vec::new();
+    let mut inputs = Vec::new();
     for file in files
         .iter()
         .filter(|file| matches!(file.kind, SourceKind::Python))
     {
         let source = read_source(file)?;
-        for endpoint in python::extract_file(&file.relative, &source, &policy)? {
+        let tree = python::parse_tree(&file.relative, &source)?;
+        inputs.push(python::ModuleInput {
+            relative: file.relative.clone(),
+            source,
+            tree: Some(tree),
+        });
+    }
+    let extraction = python::extract_project(inputs, &policy, None);
+    let router_notes = extraction.router_notes;
+    let mut routes = Vec::new();
+    for endpoints in extraction.endpoints.into_values() {
+        for extracted in endpoints {
+            let endpoint = extracted.endpoint;
+            let mut notes = endpoint.unmodeled_notes;
+            if extracted.router_backed {
+                // Why: mirror the verifier's workspace accumulator, which marks
+                // every router-backed endpoint when any include is unresolved.
+                for note in &router_notes {
+                    if !notes.contains(note) {
+                        notes.push(note.clone());
+                    }
+                }
+            }
+            notes.sort();
+            notes.dedup();
             routes.push(DiscoveredRoute {
                 id: endpoint.id,
                 method: endpoint.method,
                 path: endpoint.path,
                 handler_name: endpoint.handler_name,
                 guards: endpoint.guards,
+                notes,
                 file: endpoint.span.file,
                 line: endpoint.span.line,
             });
@@ -269,7 +354,7 @@ fn discover_routes(
             .then(left.line.cmp(&right.line))
             .then(left.id.cmp(&right.id))
     });
-    Ok(routes)
+    Ok((routes, router_notes))
 }
 
 fn scan_roles(root: Node<'_>, source: &str, roles: &mut BTreeSet<String>) {
@@ -309,10 +394,8 @@ fn scan_roles(root: Node<'_>, source: &str, roles: &mut BTreeSet<String>) {
                         .next()
                         .is_some_and(|attribute| attribute == "role")
                     || name.contains("roles");
-                if is_role {
-                    if let Some(right) = node.child_by_field_name("right") {
-                        collect_string_values(right, source, roles);
-                    }
+                if is_role && let Some(right) = node.child_by_field_name("right") {
+                    collect_string_values(right, source, roles);
                 }
             }
         }

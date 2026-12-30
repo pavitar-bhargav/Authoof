@@ -49,6 +49,7 @@ pub(crate) fn lower_field_ref(
     match node.kind() {
         "identifier" => match env.vars.get(ast::text(node, ctx.source)) {
             Some(VarKind::PathParam(name)) => Some(FieldRef::PathParam(name.clone())),
+            Some(VarKind::Field(field)) => Some(field.clone()),
             _ => None,
         },
         "attribute" => {
@@ -75,7 +76,11 @@ fn lower_attribute_field_ref(
         Some(VarKind::User) => return Some(FieldRef::UserField(attribute.to_string())),
         Some(VarKind::Body) => return Some(FieldRef::RequestBodyField(attribute.to_string())),
         Some(
-            VarKind::DbSession { .. } | VarKind::PathParam(_) | VarKind::Scalar(_) | VarKind::Other,
+            VarKind::DbSession { .. }
+            | VarKind::PathParam(_)
+            | VarKind::Scalar(_)
+            | VarKind::Field(_)
+            | VarKind::Other,
         )
         | None => {}
     }

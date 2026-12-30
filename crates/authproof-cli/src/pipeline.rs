@@ -1,7 +1,6 @@
 //! Shared parse -> diff-filter -> verify pipeline and evaluated result model.
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -17,6 +16,7 @@ use authproof_smt::{
 use crate::baseline::violation_fingerprint;
 use crate::diff::filter_workspace_for_diff;
 use crate::error::CliError;
+use crate::fs_safety;
 
 /// Outcome counts for one verification run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,6 +42,13 @@ impl Summary {
     }
 }
 
+/// Cache hits and misses for a run that used a persisted IR cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStats {
+    pub hits: usize,
+    pub misses: usize,
+}
+
 /// Verified workspace plus policy, baseline, and timing context.
 pub struct Evaluation {
     pub root: PathBuf,
@@ -51,6 +58,9 @@ pub struct Evaluation {
     pub baseline: Option<HashSet<String>>,
     pub timeout_ms: u64,
     pub elapsed_ms: u64,
+    pub parse_ms: u64,
+    pub verify_ms: u64,
+    pub cache_stats: Option<CacheStats>,
 }
 
 impl Evaluation {
@@ -83,12 +93,15 @@ impl Evaluation {
         let Some(baseline) = &self.baseline else {
             return false;
         };
-        match &verdict.outcome {
-            VerificationOutcome::ProvenViolation { rule_id, .. } => {
-                baseline.contains(&violation_fingerprint(verdict, rule_id))
-            }
-            VerificationOutcome::ProvenSafe | VerificationOutcome::Unmodeled { .. } => false,
+        let rule_ids = verdict.outcome.violation_rule_ids();
+        if rule_ids.is_empty() {
+            return false;
         }
+        // Why: an endpoint is only suppressed when every violation it raises
+        // is baselined; otherwise baselining one rule would hide a new one.
+        rule_ids
+            .iter()
+            .all(|rule_id| baseline.contains(&violation_fingerprint(verdict, rule_id)))
     }
 
     /// Look up the IR endpoint corresponding to `verdict`.
@@ -102,7 +115,7 @@ impl Evaluation {
 
     /// Write compiled SMT-LIB2 scripts for every checked endpoint into `dir`.
     pub fn dump_smt(&self, dir: &Path) -> Result<(), CliError> {
-        fs::create_dir_all(dir).map_err(|source| CliError::DumpDir {
+        fs_safety::create_dir_all(dir).map_err(|source| CliError::DumpDir {
             path: dir.to_path_buf(),
             source,
         })?;
@@ -117,7 +130,7 @@ impl Evaluation {
                     "{endpoint_index:03}-{endpoint_slug}-{kind_slug}-{script_index:02}.smt2"
                 );
                 let path = dir.join(filename);
-                fs::write(&path, &script.script)
+                fs_safety::write_file(&path, &script.script)
                     .map_err(|source| CliError::DumpWrite { path, source })?;
             }
         }
@@ -172,14 +185,26 @@ fn evaluate_with_cache(
     if let Some(diff_ref) = diff {
         filter_workspace_for_diff(root, config_path, diff_ref, &mut workspace)?;
     }
+    let parse_ms = elapsed_millis(started);
+    let verify_started = Instant::now();
     let options = VerifyOptions { timeout_ms };
-    let report = match cache {
-        Some(cache) => verify_workspace_cached_with_options(&workspace, policy, &options, cache)
-            .map_err(cached_verify_error)?
-            .report(),
-        None => verify_workspace_with_options(&workspace, policy, &options)?,
+    let (report, cache_stats) = match cache {
+        Some(cache) => {
+            let cached = verify_workspace_cached_with_options(&workspace, policy, &options, cache)
+                .map_err(cached_verify_error)?;
+            let stats = CacheStats {
+                hits: cached.cache_hits,
+                misses: cached.cache_misses,
+            };
+            (cached.report(), Some(stats))
+        }
+        None => (
+            verify_workspace_with_options(&workspace, policy, &options)?,
+            None,
+        ),
     };
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let verify_ms = elapsed_millis(verify_started);
+    let elapsed_ms = elapsed_millis(started);
     Ok(Evaluation {
         root: root.to_path_buf(),
         workspace,
@@ -188,7 +213,14 @@ fn evaluate_with_cache(
         baseline,
         timeout_ms,
         elapsed_ms,
+        parse_ms,
+        verify_ms,
+        cache_stats,
     })
+}
+
+fn elapsed_millis(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn cached_verify_error(error: CachedVerifyError) -> CliError {

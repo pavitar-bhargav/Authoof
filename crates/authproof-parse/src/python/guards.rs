@@ -89,20 +89,20 @@ pub(crate) fn guard_from_name(name: &str, policy: &PolicySpec) -> Option<AuthGua
     if looks_like_auth(&lower) {
         return Some(AuthGuard::RequiresAuth);
     }
-    if let Some(role) = lower.strip_prefix("require_") {
-        if let Some(role) = known_role(role, policy) {
-            return Some(AuthGuard::RequiresRole(vec![role]));
-        }
+    if let Some(role) = lower.strip_prefix("require_")
+        && let Some(role) = known_role(role, policy)
+    {
+        return Some(AuthGuard::RequiresRole(vec![role]));
     }
-    if let Some(role) = lower.strip_suffix("_required") {
-        if let Some(role) = known_role(role, policy) {
-            return Some(AuthGuard::RequiresRole(vec![role]));
-        }
+    if let Some(role) = lower.strip_suffix("_required")
+        && let Some(role) = known_role(role, policy)
+    {
+        return Some(AuthGuard::RequiresRole(vec![role]));
     }
-    if let Some(role) = lower.strip_suffix("_only") {
-        if let Some(role) = known_role(role, policy) {
-            return Some(AuthGuard::RequiresRole(vec![role]));
-        }
+    if let Some(role) = lower.strip_suffix("_only")
+        && let Some(role) = known_role(role, policy)
+    {
+        return Some(AuthGuard::RequiresRole(vec![role]));
     }
     None
 }

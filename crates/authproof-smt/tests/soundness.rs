@@ -88,6 +88,42 @@ fn raw_dynamic_sql_is_unmodeled() {
 }
 
 #[test]
+fn unresolved_dynamic_sql_table_has_readable_diagnostic() {
+    let mut target = access(Vec::new(), false, true);
+    target.table = "unknown".to_owned();
+    let outcome = verify(
+        &endpoint(vec![AuthGuard::RequiresAuth], vec![target]),
+        false,
+        Some(schema(false, Vec::new())),
+    );
+    assert_unmodeled(
+        outcome,
+        &[
+            "raw dynamic SQL with an unresolved table reference",
+            "cannot be modeled soundly",
+        ],
+    );
+}
+
+#[test]
+fn unresolved_table_without_dynamic_sql_has_readable_diagnostic() {
+    let mut target = access(Vec::new(), false, false);
+    target.table = "unknown".to_owned();
+    let outcome = verify(
+        &endpoint(vec![AuthGuard::RequiresAuth], vec![target]),
+        true,
+        None,
+    );
+    assert_unmodeled(
+        outcome,
+        &[
+            "could not be resolved to a known table",
+            "RLS behavior cannot be modeled",
+        ],
+    );
+}
+
+#[test]
 fn missing_schema_is_unmodeled_even_when_rls_is_required() {
     let access = access(Vec::new(), false, false);
     let outcome = verify(
@@ -514,4 +550,64 @@ fn span() -> SourceSpan {
         byte_start: 0,
         byte_end: 0,
     }
+}
+
+#[test]
+fn all_violated_rules_are_reported_for_one_endpoint() {
+    let access = access(Vec::new(), false, false);
+    let outcome = verify(
+        &endpoint(vec![AuthGuard::Public], vec![access]),
+        false,
+        Some(schema(false, Vec::new())),
+    );
+    let VerificationOutcome::ProvenViolation {
+        rule_id,
+        additional_violations,
+        ..
+    } = outcome
+    else {
+        panic!("expected a proven violation, got {outcome:?}");
+    };
+    assert_eq!(rule_id, "authentication");
+    let additional: Vec<&str> = additional_violations
+        .iter()
+        .map(|violation| violation.rule_id.as_str())
+        .collect();
+    assert!(
+        additional.contains(&"tenant-isolation"),
+        "tenant-isolation must not be masked by the authentication violation: {additional:?}"
+    );
+    assert!(
+        additional.iter().all(|rule| !rule.is_empty()),
+        "additional violations must carry rule ids: {additional:?}"
+    );
+}
+
+#[test]
+fn duplicate_rule_findings_are_deduplicated_per_endpoint() {
+    let first = access(Vec::new(), false, false);
+    let second = access(Vec::new(), false, false);
+    let outcome = verify(
+        &endpoint(
+            vec![AuthGuard::RequiresRole(vec!["member".to_owned()])],
+            vec![first, second],
+        ),
+        false,
+        Some(schema(false, Vec::new())),
+    );
+    let VerificationOutcome::ProvenViolation {
+        rule_id,
+        additional_violations,
+        ..
+    } = outcome
+    else {
+        panic!("expected a proven violation, got {outcome:?}");
+    };
+    assert_eq!(rule_id, "tenant-isolation");
+    assert!(
+        additional_violations
+            .iter()
+            .all(|violation| violation.rule_id != "tenant-isolation"),
+        "same-rule findings must be reported once: {additional_violations:?}"
+    );
 }

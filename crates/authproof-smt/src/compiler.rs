@@ -302,16 +302,28 @@ fn report_unmodelable_access(
     plan: &mut CompiledEndpoint,
 ) {
     if access.is_raw_dynamic_sql {
-        plan.push_issue(format!(
-            "raw dynamic SQL access to `{}` at {location} cannot be modeled soundly",
-            access.table
-        ));
+        if access.table == "unknown" {
+            plan.push_issue(format!(
+                "raw dynamic SQL with an unresolved table reference at {location} cannot be modeled soundly"
+            ));
+        } else {
+            plan.push_issue(format!(
+                "raw dynamic SQL access to `{}` at {location} cannot be modeled soundly",
+                access.table
+            ));
+        }
     }
     if schema.is_none() && !access.is_raw_dynamic_sql {
-        plan.push_issue(format!(
-            "no table schema available for `{}` accessed at {location}; RLS behavior cannot be modeled",
-            access.table
-        ));
+        if access.table == "unknown" {
+            plan.push_issue(format!(
+                "table access at {location} could not be resolved to a known table; RLS behavior cannot be modeled"
+            ));
+        } else {
+            plan.push_issue(format!(
+                "no table schema available for `{}` accessed at {location}; RLS behavior cannot be modeled",
+                access.table
+            ));
+        }
     }
 }
 
@@ -332,47 +344,43 @@ fn compile_access(
     report_unmodelable_access(access, schema, &location, plan);
 
     let mut modeled_template = None;
-    if !access.is_raw_dynamic_sql {
-        if let Some(schema) = schema {
-            let mut builder = QueryBuilder::new(ctx, access.uses_service_role);
-            builder.assert_expr(guards_expr.to_owned());
-            let mut modeled = access_gucs_resolved && !role_scoped;
-            if modeled {
-                for filter in &access.filters {
-                    match lower_predicate(&mut builder, filter) {
-                        Ok(expression) => builder.assert_expr(expression),
-                        Err(opaque) => {
-                            plan.push_issue(format!(
-                                "opaque SQL predicate `{opaque}` on access to `{}` at {location} cannot be modeled soundly",
-                                access.table
-                            ));
-                            modeled = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if schema.rls_enabled && !access.uses_service_role && !rls_gucs_resolved {
-                modeled = false;
-            } else if modeled
-                && schema.rls_enabled
-                && !access.uses_service_role
-                && rls_gucs_resolved
-            {
-                match effective_rls_expr(&mut builder, schema, access.op) {
+    if !access.is_raw_dynamic_sql
+        && let Some(schema) = schema
+    {
+        let mut builder = QueryBuilder::new(ctx, access.uses_service_role);
+        builder.assert_expr(guards_expr.to_owned());
+        let mut modeled = access_gucs_resolved && !role_scoped;
+        if modeled {
+            for filter in &access.filters {
+                match lower_predicate(&mut builder, filter) {
                     Ok(expression) => builder.assert_expr(expression),
                     Err(opaque) => {
                         plan.push_issue(format!(
-                            "opaque RLS predicate `{opaque}` on table `{}` cannot be modeled soundly",
-                            access.table
-                        ));
+                                "opaque SQL predicate `{opaque}` on access to `{}` at {location} cannot be modeled soundly",
+                                access.table
+                            ));
                         modeled = false;
+                        break;
                     }
                 }
             }
-            if modeled {
-                modeled_template = Some(builder);
+        }
+        if schema.rls_enabled && !access.uses_service_role && !rls_gucs_resolved {
+            modeled = false;
+        } else if modeled && schema.rls_enabled && !access.uses_service_role && rls_gucs_resolved {
+            match effective_rls_expr(&mut builder, schema, access.op) {
+                Ok(expression) => builder.assert_expr(expression),
+                Err(opaque) => {
+                    plan.push_issue(format!(
+                        "opaque RLS predicate `{opaque}` on table `{}` cannot be modeled soundly",
+                        access.table
+                    ));
+                    modeled = false;
+                }
             }
+        }
+        if modeled {
+            modeled_template = Some(builder);
         }
     }
 
@@ -436,9 +444,10 @@ fn push_rls_checks(
         return;
     }
     let schema = ctx.table_schema(&access.table);
-    if let Some(schema) = schema {
-        if !schema.rls_enabled {
-            plan.violation_checks.push(CheckPlan {
+    if let Some(schema) = schema
+        && !schema.rls_enabled
+    {
+        plan.violation_checks.push(CheckPlan {
                 rule_id: Some("rls-required".to_owned()),
                 label: format!(
                     "{} [rls-required] access #{access_index} {}",
@@ -450,7 +459,6 @@ fn push_rls_checks(
                 ),
                 query: guards_query(ctx, guards_expr, false),
             });
-        }
     }
     if access.uses_service_role {
         plan.violation_checks.push(CheckPlan {
@@ -466,15 +474,17 @@ fn push_rls_checks(
             query: guards_query(ctx, guards_expr, true),
         });
     }
-    if let Some(schema) = schema {
-        if schema.rls_enabled && rls_gucs_resolved {
-            let mut builder = QueryBuilder::new(ctx, false);
-            builder.assert_expr(guards_expr.to_owned());
-            match effective_rls_expr(&mut builder, schema, access.op) {
-                Ok(expression) => {
-                    builder.assert_expr(expression);
-                    builder.assert_expr(CROSS_ORG);
-                    plan.violation_checks.push(CheckPlan {
+    if let Some(schema) = schema
+        && schema.rls_enabled
+        && rls_gucs_resolved
+    {
+        let mut builder = QueryBuilder::new(ctx, false);
+        builder.assert_expr(guards_expr.to_owned());
+        match effective_rls_expr(&mut builder, schema, access.op) {
+            Ok(expression) => {
+                builder.assert_expr(expression);
+                builder.assert_expr(CROSS_ORG);
+                plan.violation_checks.push(CheckPlan {
                         rule_id: Some("rls-permissive".to_owned()),
                         label: format!(
                             "{} [rls-permissive] access #{access_index} {}",
@@ -486,12 +496,11 @@ fn push_rls_checks(
                         ),
                         query: builder.finish(),
                     });
-                }
-                Err(opaque) => plan.push_issue(format!(
-                    "opaque RLS predicate `{opaque}` on table `{}` cannot be modeled soundly",
-                    access.table
-                )),
             }
+            Err(opaque) => plan.push_issue(format!(
+                "opaque RLS predicate `{opaque}` on table `{}` cannot be modeled soundly",
+                access.table
+            )),
         }
     }
 }

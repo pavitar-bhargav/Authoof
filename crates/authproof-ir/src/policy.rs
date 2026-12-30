@@ -198,12 +198,12 @@ impl PolicySpec {
                 return Err(PolicyValidationError::DuplicateRole { role: role.clone() });
             }
         }
-        if let Some(admin_role) = &self.admin_role {
-            if !seen.contains(admin_role.as_str()) {
-                return Err(PolicyValidationError::UnknownAdminRole {
-                    role: admin_role.clone(),
-                });
-            }
+        if let Some(admin_role) = &self.admin_role
+            && !seen.contains(admin_role.as_str())
+        {
+            return Err(PolicyValidationError::UnknownAdminRole {
+                role: admin_role.clone(),
+            });
         }
         let mut hierarchy_seen = HashSet::new();
         for entry in &self.role_hierarchy {

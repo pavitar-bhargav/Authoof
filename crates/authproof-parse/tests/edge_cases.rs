@@ -904,7 +904,7 @@ app.include_router(router, prefix=\"/admin\", dependencies=[Depends(require_admi
 }
 
 #[test]
-fn cross_file_router_include_marks_router_endpoints_unmodeled() {
+fn cross_file_router_include_resolves_prefix_and_guard() {
     let workspace = Workspace::new("cross-file-router");
     workspace.write(
         "routers.py",
@@ -932,14 +932,9 @@ app.include_router(invoice_router, prefix=\"/api\", dependencies=[Depends(get_cu
     assert_eq!(ir.endpoints.len(), 1);
     let endpoint = &ir.endpoints[0];
     assert_eq!(endpoint.handler_name, "get_invoice");
-    assert!(
-        endpoint
-            .unmodeled_notes
-            .iter()
-            .any(|note| note.contains("include_router target `invoice_router`")),
-        "cross-file include must be flagged: {:?}",
-        endpoint.unmodeled_notes
-    );
+    assert_eq!(endpoint.path, "/api/invoices/{invoice_id}");
+    assert_eq!(endpoint.guards, vec![AuthGuard::RequiresAuth]);
+    assert_eq!(endpoint.unmodeled_notes.len(), 0);
 }
 
 #[test]

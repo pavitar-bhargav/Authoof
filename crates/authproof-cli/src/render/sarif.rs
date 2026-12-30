@@ -21,9 +21,9 @@ const SARIF_VERSION: &str = "2.1.0";
 pub fn render_sarif(evaluation: &Evaluation) -> Result<String, CliError> {
     let mut rule_ids: Vec<&str> = RULE_IDS.to_vec();
     for verdict in &evaluation.report.verdicts {
-        if let VerificationOutcome::ProvenViolation { rule_id, .. } = &verdict.outcome {
-            if !rule_ids.contains(&rule_id.as_str()) {
-                rule_ids.push(rule_id.as_str());
+        for rule_id in verdict.outcome.violation_rule_ids() {
+            if !rule_ids.contains(&rule_id) {
+                rule_ids.push(rule_id);
             }
         }
     }
@@ -78,31 +78,30 @@ fn results(evaluation: &Evaluation, rule_ids: &[&str]) -> Vec<Value> {
         let endpoint = evaluation.endpoint_for(verdict);
         match &verdict.outcome {
             VerificationOutcome::ProvenSafe => {}
-            VerificationOutcome::ProvenViolation {
-                rule_id,
-                summary,
-                counter_example,
-                ..
-            } => {
-                let counter_text = format_counter_example(counter_example, primary_table(endpoint));
-                let message = format!(
-                    "{summary}\nCounter-example: {counter_text}\nRemediation: {}",
-                    remediation(rule_id)
-                );
-                let rule_index = rule_ids
-                    .iter()
-                    .position(|candidate| *candidate == rule_id.as_str());
-                results.push(json!({
-                    "ruleId": rule_id,
-                    "ruleIndex": rule_index,
-                    "level": "error",
-                    "message": { "text": message },
-                    "locations": [location(verdict)],
-                    "partialFingerprints": {
-                        "authoof/v1": violation_fingerprint(verdict, rule_id)
-                    },
-                    "properties": properties(evaluation, verdict)
-                }));
+            VerificationOutcome::ProvenViolation { .. } => {
+                for violation in verdict.outcome.violations() {
+                    let counter_text =
+                        format_counter_example(&violation.counter_example, primary_table(endpoint));
+                    let message = format!(
+                        "{}\nCounter-example: {counter_text}\nRemediation: {}",
+                        violation.summary,
+                        remediation(&violation.rule_id)
+                    );
+                    let rule_index = rule_ids
+                        .iter()
+                        .position(|candidate| *candidate == violation.rule_id.as_str());
+                    results.push(json!({
+                        "ruleId": violation.rule_id,
+                        "ruleIndex": rule_index,
+                        "level": "error",
+                        "message": { "text": message },
+                        "locations": [location(verdict)],
+                        "partialFingerprints": {
+                            "authoof/v1": violation_fingerprint(verdict, &violation.rule_id)
+                        },
+                        "properties": properties(evaluation, verdict)
+                    }));
+                }
             }
             VerificationOutcome::Unmodeled { reason } => {
                 let rule_index = rule_ids

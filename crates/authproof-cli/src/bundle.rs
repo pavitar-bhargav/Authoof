@@ -2,10 +2,10 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use authproof_ir::{EndpointIr, VerificationOutcome};
 use authproof_smt::compile_endpoint_scripts;
-use chrono::{SecondsFormat, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,6 +13,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::baseline::normalize_file;
 use crate::error::CliError;
+use crate::fs_safety;
 use crate::git::CommitInfo;
 use crate::keys;
 use crate::pipeline::Evaluation;
@@ -55,6 +56,8 @@ struct EndpointProof {
     line: usize,
     verdict: ProofVerdict,
     rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional_rule_ids: Vec<String>,
     smt2_sha256: String,
 }
 
@@ -78,6 +81,7 @@ struct SummaryProof {
 /// Verify a workspace, build a canonical proof payload, and write its signed bundle.
 pub fn write_bundle(
     path: &Path,
+    project_root: &Path,
     evaluation: &Evaluation,
     config_path: &Path,
     commit: &CommitInfo,
@@ -100,18 +104,63 @@ pub fn write_bundle(
             message: format!("failed to serialize proof bundle: {error}"),
         })?;
     serialized.push('\n');
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|source| CliError::BundleWrite {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        }
-    }
-    fs::write(path, serialized).map_err(|source| CliError::BundleWrite {
+    fs_safety::ensure_parent_dir(path, project_root).map_err(|source| CliError::BundleWrite {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    fs_safety::write_file(path, &serialized).map_err(|source| CliError::BundleWrite {
         path: path.to_path_buf(),
         source,
     })
+}
+
+fn rfc3339_utc_now() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    format_rfc3339_utc(seconds)
+}
+
+/// Format Unix seconds as a UTC RFC 3339 timestamp with second precision.
+fn format_rfc3339_utc(seconds: u64) -> String {
+    let days = i64::try_from(seconds / 86_400).unwrap_or(i64::MAX);
+    let time_of_day = u32::try_from(seconds % 86_400).unwrap_or(0);
+    let (year, month, day) = civil_from_days(days);
+    let hour = time_of_day / 3_600;
+    let minute = (time_of_day % 3_600) / 60;
+    let second = time_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+// Why: Howard Hinnant's civil-from-days algorithm keeps UTC formatting
+// dependency-free, avoiding the unmaintained chrono advisory.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 {
+        march_month + 3
+    } else {
+        march_month - 9
+    };
+    if month <= 2 {
+        year += 1;
+    }
+    (
+        year,
+        u32::try_from(month).unwrap_or(1),
+        u32::try_from(day).unwrap_or(1),
+    )
 }
 
 fn build_payload(
@@ -121,12 +170,17 @@ fn build_payload(
 ) -> Result<Value, CliError> {
     let mut endpoints = Vec::with_capacity(evaluation.report.verdicts.len());
     for verdict in &evaluation.report.verdicts {
-        let (proof_verdict, rule_id) = match &verdict.outcome {
-            VerificationOutcome::ProvenSafe => (ProofVerdict::ProvenSafe, None),
-            VerificationOutcome::ProvenViolation { rule_id, .. } => {
-                (ProofVerdict::ProvenViolation, Some(rule_id.clone()))
-            }
-            VerificationOutcome::Unmodeled { .. } => (ProofVerdict::Unmodeled, None),
+        let (proof_verdict, rule_id, additional_rule_ids) = match &verdict.outcome {
+            VerificationOutcome::ProvenSafe => (ProofVerdict::ProvenSafe, None, Vec::new()),
+            VerificationOutcome::ProvenViolation { rule_id, .. } => (
+                ProofVerdict::ProvenViolation,
+                Some(rule_id.clone()),
+                verdict.outcome.violation_rule_ids()[1..]
+                    .iter()
+                    .map(|id| (*id).to_owned())
+                    .collect(),
+            ),
+            VerificationOutcome::Unmodeled { .. } => (ProofVerdict::Unmodeled, None, Vec::new()),
         };
         let endpoint = evaluation
             .endpoint_for(verdict)
@@ -142,6 +196,7 @@ fn build_payload(
             line: verdict.span.line,
             verdict: proof_verdict,
             rule_id,
+            additional_rule_ids,
             smt2_sha256: smt2_sha256(evaluation, endpoint),
         });
     }
@@ -152,7 +207,7 @@ fn build_payload(
     let payload = Payload {
         schema_version: SCHEMA_VERSION,
         tool_version: env!("CARGO_PKG_VERSION").to_owned(),
-        generated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        generated_at: rfc3339_utc_now(),
         git: GitProvenance {
             commit_sha: commit.commit_sha.clone(),
             dirty: commit.dirty,
@@ -238,6 +293,20 @@ fn validate_payload(payload: &Payload) -> Result<(), String> {
                 endpoint.endpoint_id
             ));
         }
+        if endpoint.additional_rule_ids.iter().any(String::is_empty) {
+            return Err(format!(
+                "endpoint `{}` has an empty additional rule_id",
+                endpoint.endpoint_id
+            ));
+        }
+        if !matches!(endpoint.verdict, ProofVerdict::ProvenViolation)
+            && !endpoint.additional_rule_ids.is_empty()
+        {
+            return Err(format!(
+                "endpoint `{}` lists additional rule ids without a proven violation",
+                endpoint.endpoint_id
+            ));
+        }
     }
     if payload.summary.proven_safe != proven_safe
         || payload.summary.violations != violations
@@ -308,7 +377,15 @@ fn write_canonical(value: &Value, output: &mut String) {
 mod tests {
     use serde_json::json;
 
-    use super::canonical_json;
+    use super::{canonical_json, format_rfc3339_utc};
+
+    #[test]
+    fn formats_utc_timestamps_including_leap_days() {
+        assert_eq!(format_rfc3339_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_rfc3339_utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(format_rfc3339_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(format_rfc3339_utc(4_102_444_800), "2100-01-01T00:00:00Z");
+    }
 
     #[test]
     fn canonical_json_sorts_keys_without_whitespace() {

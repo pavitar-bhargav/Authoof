@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use authproof_ir::{
@@ -10,6 +9,7 @@ use authproof_ir::{
 };
 
 use crate::error::CliError;
+use crate::fs_safety;
 use crate::pipeline::Evaluation;
 use crate::regen_plan::{TestPlan, build_plan};
 
@@ -22,28 +22,25 @@ pub fn render_tests(evaluation: &Evaluation) -> Result<String, CliError> {
     let mut used_names = HashSet::new();
     let mut emitted = false;
     for verdict in &evaluation.report.verdicts {
-        let VerificationOutcome::ProvenViolation {
-            rule_id,
-            summary,
-            counter_example,
-            ..
-        } = &verdict.outcome
-        else {
+        if !matches!(verdict.outcome, VerificationOutcome::ProvenViolation { .. }) {
             continue;
-        };
-        emitted = true;
+        }
         let endpoint = evaluation.endpoint_for(verdict);
-        let name = unique_function_name(&verdict.endpoint_id, rule_id, &mut used_names);
-        output.push_str("\n\n");
-        output.push_str(&render_test(
-            &name,
-            evaluation,
-            endpoint,
-            verdict,
-            rule_id,
-            summary,
-            counter_example,
-        )?);
+        for violation in verdict.outcome.violations() {
+            emitted = true;
+            let name =
+                unique_function_name(&verdict.endpoint_id, &violation.rule_id, &mut used_names);
+            output.push_str("\n\n");
+            output.push_str(&render_test(
+                &name,
+                evaluation,
+                endpoint,
+                verdict,
+                &violation.rule_id,
+                &violation.summary,
+                &violation.counter_example,
+            )?);
+        }
     }
     if !emitted {
         output.push_str("\n\n# No proven violations: there are no regression tests to generate.\n");
@@ -54,12 +51,12 @@ pub fn render_tests(evaluation: &Evaluation) -> Result<String, CliError> {
 /// Write `test_authoof_regressions.py` into `dir`.
 pub fn write_tests(dir: &Path, evaluation: &Evaluation) -> Result<PathBuf, CliError> {
     let contents = render_tests(evaluation)?;
-    fs::create_dir_all(dir).map_err(|source| CliError::EmitTestsDir {
+    fs_safety::create_dir_all(dir).map_err(|source| CliError::EmitTestsDir {
         path: dir.to_path_buf(),
         source,
     })?;
     let path = dir.join(TEST_FILE_NAME);
-    fs::write(&path, contents).map_err(|source| CliError::EmitTestsWrite {
+    fs_safety::write_file(&path, &contents).map_err(|source| CliError::EmitTestsWrite {
         path: path.clone(),
         source,
     })?;

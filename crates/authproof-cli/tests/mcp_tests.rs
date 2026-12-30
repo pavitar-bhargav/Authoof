@@ -425,3 +425,179 @@ fn mcp_rejects_unknown_tool_arguments() {
     let stderr = client.finish();
     assert!(stderr.is_empty(), "unexpected MCP diagnostics: {stderr}");
 }
+
+#[test]
+fn mcp_verify_file_resolves_cross_file_router_models_and_dependencies() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    for dir in ["app", "app/routers"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("app/__init__.py"), "").unwrap();
+    fs::write(root.join("app/routers/__init__.py"), "").unwrap();
+    fs::write(
+        root.join("authoof.yaml"),
+        "\
+version: 1
+roles:
+  - member
+  - admin
+admin_role: admin
+tenant_tables:
+  - table: invoices
+    tenant_column: org_id
+    owner_column: owner_id
+    require_rls: false
+route_rules:
+  - path: /api/*
+    methods: [GET]
+    required_roles: [member, admin]
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("schema.sql"),
+        "\
+CREATE TABLE users (
+    id SERIAL PRIMARY KEY,
+    org_id INTEGER NOT NULL,
+    role TEXT NOT NULL
+);
+
+CREATE TABLE invoices (
+    id SERIAL PRIMARY KEY,
+    org_id INTEGER NOT NULL,
+    owner_id INTEGER NOT NULL
+);
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/models.py"),
+        "\
+from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
+
+
+class User(Base):
+    __tablename__ = \"users\"
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, nullable=False)
+    role = Column(String, nullable=False)
+
+
+class Invoice(Base):
+    __tablename__ = \"invoices\"
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, nullable=False)
+    owner_id = Column(Integer, nullable=False)
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/deps.py"),
+        "\
+from fastapi import Header, HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.models import User
+
+engine = create_engine(\"postgresql+psycopg://app_user:secret@localhost/app\")
+SessionLocal = sessionmaker(bind=engine, autoflush=False)
+TOKENS = {
+    \"member-token\": User(id=1, org_id=10, role=\"member\"),
+    \"admin-token\": User(id=2, org_id=10, role=\"admin\"),
+}
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def get_current_user(authorization: str = Header(...)) -> User:
+    user = TOKENS.get(authorization.removeprefix(\"Bearer \"))
+    if user is None:
+        raise HTTPException(status_code=401, detail=\"Invalid token\")
+    return user
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/routers/invoices.py"),
+        "\
+from fastapi import APIRouter, Depends
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.deps import get_current_user, get_db
+from app.models import Invoice, User
+
+router = APIRouter(prefix=\"/invoices\")
+
+
+@router.get(\"/{invoice_id}\")
+def get_invoice(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return db.execute(
+        select(Invoice).where(
+            Invoice.id == invoice_id,
+            Invoice.org_id == user.org_id,
+            Invoice.owner_id == user.id,
+        )
+    ).all()
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/main.py"),
+        "\
+from fastapi import Depends, FastAPI
+
+from app.deps import get_current_user
+from app.routers.invoices import router as invoices_router
+
+app = FastAPI()
+app.include_router(
+    invoices_router,
+    prefix=\"/api\",
+    dependencies=[Depends(get_current_user)],
+)
+",
+    )
+    .unwrap();
+
+    let mut client = McpClient::spawn(root);
+    client.initialize();
+    let result = client.call_tool(
+        2,
+        "verify_file",
+        &json!({ "path": "app/routers/invoices.py" }),
+    );
+    assert_eq!(result["summary"]["total"], json!(1));
+    assert_eq!(result["summary"]["proven_safe"], json!(1));
+    assert_eq!(result["summary"]["violations"], json!(0));
+    assert_eq!(result["summary"]["unmodeled"], json!(0));
+    assert_eq!(result["summary"]["coverage_percent"], json!(100.0));
+    let verdict = &result["verdicts"][0];
+    assert_eq!(
+        verdict["endpoint_id"],
+        json!("GET /api/invoices/{invoice_id}")
+    );
+    assert_eq!(verdict["outcome"], json!("proven_safe"));
+    assert!(
+        verdict["remediation"].is_null(),
+        "safe cross-file endpoint must not suggest remediation: {verdict}"
+    );
+    let stderr = client.finish();
+    assert!(stderr.is_empty(), "unexpected MCP diagnostics: {stderr}");
+}

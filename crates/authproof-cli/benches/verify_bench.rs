@@ -170,17 +170,24 @@ fn run_warm_samples(fixtures: &[Fixture], options: VerifyOptions) -> BenchResult
 }
 
 fn discover_fixtures() -> BenchResult<Vec<Fixture>> {
-    let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
+    let tests_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests");
     let mut roots = Vec::new();
-    for entry in fs::read_dir(&corpus)? {
-        let path = entry?.path();
-        if path.is_dir() && path.join("app.py").exists() {
-            roots.push(path);
+    for directory in [tests_root.join("corpus"), tests_root.join("bench_fixtures")] {
+        for entry in fs::read_dir(&directory)? {
+            let root = entry?.path();
+            let has_app = root.join("app.py").exists() || root.join("app/main.py").exists();
+            if root.is_dir() && has_app {
+                roots.push(root);
+            }
         }
     }
     roots.sort();
     if roots.is_empty() {
-        return Err(format!("no corpus fixtures found under `{}`", corpus.display()).into());
+        return Err(format!(
+            "no benchmark fixtures found under `{}`",
+            tests_root.display()
+        )
+        .into());
     }
     roots
         .into_iter()

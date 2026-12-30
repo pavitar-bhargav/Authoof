@@ -99,10 +99,11 @@ pub(crate) fn sql_function_references(sql: &str) -> Vec<String> {
             while lookahead < bytes.len() && bytes[lookahead].is_ascii_whitespace() {
                 lookahead += 1;
             }
-            if let Some(name) = name {
-                if lookahead < bytes.len() && bytes[lookahead] == b'(' {
-                    result.push(name.to_ascii_lowercase());
-                }
+            if let Some(name) = name
+                && lookahead < bytes.len()
+                && bytes[lookahead] == b'('
+            {
+                result.push(name.to_ascii_lowercase());
             }
             continue;
         }
@@ -389,12 +390,11 @@ fn sequence_value(node: Node<'_>, index: usize) -> Option<Node<'_>> {
 fn provenance(node: Node<'_>, env: &LocalEnv, ctx: &ModuleCtx<'_>) -> SessionGucValue {
     let node = ast::unwrap_parentheses(node);
     if node.kind() == "call" {
-        if let Some(name) = ast::callee_name(node, ctx.source) {
-            if matches!(name.as_str(), "str" | "int" | "float" | "bool") {
-                if let Some(argument) = ast::positional_args(node).into_iter().next() {
-                    return provenance(argument, env, ctx);
-                }
-            }
+        if let Some(name) = ast::callee_name(node, ctx.source)
+            && matches!(name.as_str(), "str" | "int" | "float" | "bool")
+            && let Some(argument) = ast::positional_args(node).into_iter().next()
+        {
+            return provenance(argument, env, ctx);
         }
         return SessionGucValue::Untrusted;
     }

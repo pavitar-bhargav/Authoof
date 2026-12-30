@@ -69,6 +69,491 @@ fn init_drafts_valid_commented_policy_and_refuses_overwrite() {
     assert!(!rewritten.contains("sentinel"));
 }
 
+fn write_project_file(root: &Path, relative: &str, contents: &str) {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
+}
+
+#[test]
+fn init_drafts_cross_file_prefix_and_guards_for_multi_file_app() {
+    let temp = tempdir().unwrap();
+    write_project_file(temp.path(), "app/__init__.py", "");
+    write_project_file(temp.path(), "app/routers/__init__.py", "");
+    write_project_file(
+        temp.path(),
+        "app/deps.py",
+        "\
+from fastapi import Depends
+
+
+def require_member(user: dict = Depends(lambda: None)):
+    if user[\"role\"] != \"member\":
+        raise PermissionError(\"member required\")
+    return user
+",
+    );
+    write_project_file(
+        temp.path(),
+        "app/routers/invoices.py",
+        "\
+from fastapi import APIRouter, Depends
+from app.deps import require_member
+
+router = APIRouter(prefix=\"/invoices\", dependencies=[Depends(require_member)])
+
+
+@router.get(\"/{invoice_id}\")
+def get_invoice(invoice_id: int):
+    return {\"id\": invoice_id}
+",
+    );
+    write_project_file(
+        temp.path(),
+        "app/main.py",
+        "\
+from fastapi import FastAPI
+from app.routers.invoices import router as invoices_router
+
+app = FastAPI()
+app.include_router(invoices_router, prefix=\"/api\")
+",
+    );
+
+    let output = run(authoof().arg("init").arg(temp.path()));
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("GET /api/invoices/{invoice_id} [guards: role: member]"),
+        "init must resolve cross-file prefixes and guards: {out}"
+    );
+    assert!(
+        !out.contains("placeholder"),
+        "discovered roles must not use a placeholder: {out}"
+    );
+
+    let draft = fs::read_to_string(temp.path().join("authoof.yaml")).unwrap();
+    let policy = PolicySpec::from_str(&draft).expect("draft must validate");
+    assert_eq!(policy.roles, vec!["member"]);
+    let rule = policy
+        .route_rules
+        .iter()
+        .find(|rule| rule.path == "/api/invoices/*")
+        .expect("draft must include resolved route rule");
+    assert_eq!(rule.methods, [authproof_ir::HttpMethod::Get]);
+    assert_eq!(rule.required_roles, vec!["member"]);
+
+    let checked = run(authoof().arg("check").arg(temp.path()));
+    assert_eq!(code(&checked), 0, "stderr: {}", stderr(&checked));
+}
+
+#[test]
+fn check_explains_cross_file_diagnostics_without_raw_unknown_or_ansi() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    write_project_file(root, "app/__init__.py", "");
+    write_project_file(root, "app/routers/__init__.py", "");
+    write_project_file(
+        root,
+        "authoof.yaml",
+        "\
+version: 1
+roles:
+  - member
+  - admin
+admin_role: admin
+tenant_tables:
+  - table: invoices
+    tenant_column: org_id
+    owner_column: owner_id
+    require_rls: false
+route_rules:
+  - path: /api/*
+    methods: [GET]
+    required_roles: [member, admin]
+",
+    );
+    write_project_file(
+        root,
+        "schema.sql",
+        "\
+CREATE TABLE users (
+    id SERIAL PRIMARY KEY,
+    org_id INTEGER NOT NULL,
+    role TEXT NOT NULL
+);
+
+CREATE TABLE invoices (
+    id SERIAL PRIMARY KEY,
+    org_id INTEGER NOT NULL,
+    owner_id INTEGER NOT NULL
+);
+",
+    );
+    write_project_file(
+        root,
+        "app/models.py",
+        "\
+from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
+
+
+class User(Base):
+    __tablename__ = \"users\"
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, nullable=False)
+    role = Column(String, nullable=False)
+
+
+class Invoice(Base):
+    __tablename__ = \"invoices\"
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, nullable=False)
+    owner_id = Column(Integer, nullable=False)
+",
+    );
+    write_project_file(
+        root,
+        "app/deps.py",
+        "\
+from fastapi import Header, HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.models import User
+
+engine = create_engine(\"postgresql+psycopg://app_user:secret@localhost/app\")
+SessionLocal = sessionmaker(bind=engine, autoflush=False)
+TOKENS = {
+    \"member-token\": User(id=1, org_id=10, role=\"member\"),
+    \"admin-token\": User(id=2, org_id=10, role=\"admin\"),
+}
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def get_current_user(authorization: str = Header(...)) -> User:
+    user = TOKENS.get(authorization.removeprefix(\"Bearer \"))
+    if user is None:
+        raise HTTPException(status_code=401, detail=\"Invalid token\")
+    return user
+",
+    );
+    write_project_file(
+        root,
+        "app/routers/invoices.py",
+        "\
+from fastapi import APIRouter, Depends
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
+
+from app.deps import get_current_user, get_db
+from app.models import Invoice, User
+
+router = APIRouter(prefix=\"/invoices\")
+
+
+@router.get(\"/{invoice_id}\")
+def get_invoice(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return db.execute(select(Invoice).where(Invoice.id == invoice_id)).all()
+
+
+@router.get(\"/export\")
+def export_invoices(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    statement = f\"SELECT * FROM invoices WHERE org_id = {user.org_id}\"
+    return db.execute(text(statement)).all()
+",
+    );
+    write_project_file(
+        root,
+        "app/main.py",
+        "\
+from fastapi import Depends, FastAPI
+
+from app.deps import get_current_user
+from app.routers.invoices import router as invoices_router
+
+app = FastAPI()
+app.include_router(
+    invoices_router,
+    prefix=\"/api\",
+    dependencies=[Depends(get_current_user)],
+)
+",
+    );
+
+    let output = run(authoof().arg("check").arg(root));
+    assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("GET /api/invoices/{invoice_id} violates `tenant-isolation`"),
+        "resolved route id must appear in diagnostics: {out}"
+    );
+    assert!(
+        out.contains("app/routers/invoices.py"),
+        "diagnostic source span must point at the router file: {out}"
+    );
+    assert!(
+        out.contains("GET /api/invoices/export could not be modeled soundly"),
+        "dynamic endpoint must be reported with its resolved route: {out}"
+    );
+    assert!(
+        out.contains("raw dynamic SQL with an unresolved table reference"),
+        "dynamic SQL diagnostic must not expose a placeholder table: {out}"
+    );
+    assert!(
+        !out.contains("access to `unknown`"),
+        "human output must not render raw `unknown` placeholders: {out}"
+    );
+    assert!(
+        !out.contains("\u{1b}["),
+        "human output must not depend on ANSI color: {out}"
+    );
+    assert!(
+        out.lines()
+            .last()
+            .unwrap_or_default()
+            .contains("Proven Safe (UNSAT): 0 | Violations (SAT): 1 | Unmodeled: 1"),
+        "linear summary line must remain present: {out}"
+    );
+}
+
+#[test]
+fn init_does_not_fabricate_member_role_without_discovered_roles() {
+    let temp = tempdir().unwrap();
+    write_project_file(
+        temp.path(),
+        "app.py",
+        "\
+from fastapi import Depends, FastAPI
+
+app = FastAPI()
+
+
+def get_current_user():
+    return {}
+
+
+@app.get(\"/health\")
+def health(user: dict = Depends(get_current_user)):
+    return {\"ok\": True}
+",
+    );
+
+    let output = run(authoof().arg("init").arg(temp.path()));
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("No role names discovered") && out.contains("authenticated"),
+        "init must disclose the placeholder role: {out}"
+    );
+
+    let draft = fs::read_to_string(temp.path().join("authoof.yaml")).unwrap();
+    let policy = PolicySpec::from_str(&draft).expect("draft must validate");
+    assert_eq!(policy.roles, vec!["authenticated"]);
+    assert!(
+        !draft.contains("member"),
+        "draft must not fabricate a member role: {draft}"
+    );
+    let rule = &policy.route_rules[0];
+    assert_eq!(rule.path, "/health");
+    assert_eq!(rule.required_roles, vec!["authenticated"]);
+
+    let checked = run(authoof().arg("check").arg(temp.path()));
+    assert_eq!(code(&checked), 0, "stderr: {}", stderr(&checked));
+}
+
+#[test]
+fn init_skips_unmodeled_routes_and_reports_dynamic_mounting() {
+    let temp = tempdir().unwrap();
+    write_project_file(
+        temp.path(),
+        "app.py",
+        "\
+from fastapi import APIRouter, FastAPI
+
+app = FastAPI()
+router = APIRouter(prefix=\"/invoices\")
+
+
+@router.get(\"/{invoice_id}\")
+def get_invoice(invoice_id: int):
+    return {\"id\": invoice_id}
+
+
+def active_router():
+    return router
+
+
+app.include_router(active_router())
+",
+    );
+
+    let output = run(authoof().arg("init").arg(temp.path()));
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("include_router target is not a simple identifier"),
+        "init must report unresolved router mounting: {out}"
+    );
+    assert!(
+        out.contains("could not be fully modeled") && out.contains("GET /invoices/{invoice_id}"),
+        "init must report skipped unmodeled routes: {out}"
+    );
+
+    let draft = fs::read_to_string(temp.path().join("authoof.yaml")).unwrap();
+    let policy = PolicySpec::from_str(&draft).expect("draft must validate");
+    assert!(
+        policy.route_rules.is_empty(),
+        "unmodeled routes must not be drafted as authoritative rules: {draft}"
+    );
+    assert!(
+        draft.contains("# Skipped GET /invoices/{invoice_id}"),
+        "draft must record the skipped route and reason: {draft}"
+    );
+    assert!(
+        draft.contains("include_router target is not a simple identifier"),
+        "draft must preserve the unmodeled reason: {draft}"
+    );
+}
+
+#[test]
+fn check_flags_imperative_and_websocket_routes_as_unmodeled() {
+    let temp = tempdir().unwrap();
+    write_project_file(
+        temp.path(),
+        "app.py",
+        "\
+from fastapi import FastAPI
+
+app = FastAPI()
+
+
+def list_all():
+    return {}
+
+
+app.add_api_route(\"/api/all\", list_all, methods=[\"GET\"])
+
+
+@app.websocket(\"/ws/tenant\")
+async def tenant_ws(websocket):
+    return None
+",
+    );
+    write_project_file(
+        temp.path(),
+        "authoof.yaml",
+        "version: 1\n\
+         roles:\n\
+         \x20 - admin\n\
+         admin_role: admin\n\
+         tenant_tables: []\n\
+         route_rules: []\n",
+    );
+
+    let output = run(authoof().arg("check").arg(temp.path()));
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("Unmodeled: 2"),
+        "imperative and websocket routes must not be silently ignored: {out}"
+    );
+    assert!(
+        out.contains("GET /api/all"),
+        "missing imperative route: {out}"
+    );
+    assert!(
+        out.contains("ANY /ws/tenant"),
+        "missing websocket route: {out}"
+    );
+    assert!(
+        out.contains("add_api_route"),
+        "missing imperative reason: {out}"
+    );
+    assert!(out.contains("websocket"), "missing websocket reason: {out}");
+
+    let strict = run(authoof()
+        .arg("check")
+        .arg(temp.path())
+        .arg("--strict-unmodeled"));
+    assert_eq!(code(&strict), 1);
+
+    let json_output = run(authoof()
+        .arg("check")
+        .arg(temp.path())
+        .arg("--format")
+        .arg("json"));
+    assert_eq!(code(&json_output), 0);
+    let json: Value = serde_json::from_str(&stdout(&json_output)).unwrap();
+    assert_eq!(json["summary"]["unmodeled"], json!(2));
+    let verdicts = json["verdicts"].as_array().unwrap();
+    assert_eq!(verdicts.len(), 2);
+    assert!(
+        verdicts
+            .iter()
+            .all(|verdict| verdict["outcome"] == "unmodeled")
+    );
+}
+
+#[test]
+fn init_skips_imperative_and_websocket_routes() {
+    let temp = tempdir().unwrap();
+    write_project_file(
+        temp.path(),
+        "app.py",
+        "\
+from fastapi import FastAPI
+
+app = FastAPI()
+
+
+def list_all():
+    return {}
+
+
+app.add_api_route(\"/api/all\", list_all, methods=[\"GET\"])
+
+
+@app.websocket(\"/ws/tenant\")
+async def tenant_ws(websocket):
+    return None
+",
+    );
+    let output = run(authoof().arg("init").arg(temp.path()));
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("could not be fully modeled"),
+        "init must report unmodeled routes: {out}"
+    );
+    let draft = fs::read_to_string(temp.path().join("authoof.yaml")).unwrap();
+    let policy = PolicySpec::from_str(&draft).expect("draft must validate");
+    assert!(
+        policy.route_rules.is_empty(),
+        "unmodeled routes must not be drafted as authoritative rules: {draft}"
+    );
+    assert!(draft.contains("# Skipped GET /api/all"), "{draft}");
+    assert!(draft.contains("# Skipped ANY /ws/tenant"), "{draft}");
+}
+
 #[test]
 fn init_refuses_to_overwrite_legacy_authproof_yaml() {
     let temp = tempdir().unwrap();
@@ -160,6 +645,10 @@ fn baseline_suppresses_debt_and_fails_on_new_violations() {
     let baseline = run(authoof().arg("baseline").arg(temp.path()));
     assert_eq!(code(&baseline), 0, "stderr: {}", stderr(&baseline));
     assert!(stdout(&baseline).contains("Wrote 1 violation fingerprint(s)"));
+    assert!(
+        stdout(&baseline).contains("--baseline"),
+        "baseline output must show how to use the written baseline"
+    );
     let baseline_path = temp.path().join(BASELINE_FILE);
     let baseline_json: Value =
         serde_json::from_str(&fs::read_to_string(&baseline_path).unwrap()).unwrap();
@@ -391,6 +880,16 @@ fn report_writes_self_contained_html_matrix() {
         "id=\"permissions-table\"",
         "id=\"filter-search\"",
         "id=\"filter-verdict\"",
+        "<label for=\"filter-search\">Filter</label>",
+        "<label for=\"filter-verdict\">Verdict</label>",
+        "id=\"filter-count\"",
+        "aria-live=\"polite\"",
+        "role=\"status\"",
+        "<th scope=\"row\">",
+        "scope=\"col\"",
+        ":focus-visible",
+        "prefers-reduced-motion",
+        "<caption class=\"visually-hidden\">",
         "Proven Safe",
         "Violations",
         "Unmodeled",
@@ -596,6 +1095,63 @@ fn diff_checks_only_endpoints_affected_by_changed_files() {
 }
 
 #[test]
+fn diff_verifies_all_endpoints_when_unscoped_source_changes() {
+    let temp = tempdir().unwrap();
+    write_diff_repo(temp.path());
+
+    fs::write(temp.path().join("README.md"), "# docs only\n").unwrap();
+    let docs = run(authoof()
+        .arg("check")
+        .arg(temp.path())
+        .arg("--diff")
+        .arg("HEAD")
+        .arg("--format")
+        .arg("json"));
+    assert_eq!(code(&docs), 0, "stderr: {}", stderr(&docs));
+    let json: Value = serde_json::from_str(&stdout(&docs)).unwrap();
+    assert_eq!(json["summary"]["total"], json!(0));
+
+    fs::remove_file(temp.path().join("README.md")).unwrap();
+    fs::write(temp.path().join("shared_models.py"), "VALUE = 1\n").unwrap();
+    let python_change = run(authoof()
+        .arg("check")
+        .arg(temp.path())
+        .arg("--diff")
+        .arg("HEAD")
+        .arg("--format")
+        .arg("json"));
+    assert_eq!(
+        code(&python_change),
+        1,
+        "stderr: {}",
+        stderr(&python_change)
+    );
+    let json: Value = serde_json::from_str(&stdout(&python_change)).unwrap();
+    assert_eq!(json["summary"]["total"], json!(2));
+    assert!(json["verdicts"].as_array().unwrap().iter().any(|verdict| {
+        verdict["path"] == "/api/invoices/{invoice_id}" && verdict["outcome"] == "proven_safe"
+    }));
+
+    fs::remove_file(temp.path().join("shared_models.py")).unwrap();
+    fs::create_dir_all(temp.path().join("migrations")).unwrap();
+    fs::write(
+        temp.path().join("migrations/002_followup.sql"),
+        "CREATE INDEX idx_invoices_org_id ON invoices (org_id);\n",
+    )
+    .unwrap();
+    let sql_change = run(authoof()
+        .arg("check")
+        .arg(temp.path())
+        .arg("--diff")
+        .arg("HEAD")
+        .arg("--format")
+        .arg("json"));
+    assert_eq!(code(&sql_change), 1, "stderr: {}", stderr(&sql_change));
+    let json: Value = serde_json::from_str(&stdout(&sql_change)).unwrap();
+    assert_eq!(json["summary"]["total"], json!(2));
+}
+
+#[test]
 fn config_defaults_to_authoof_yaml_with_legacy_fallback() {
     let legacy = tempdir().unwrap();
     copy_corpus_files(legacy.path(), VULN_FIXTURE);
@@ -674,4 +1230,92 @@ fn broken_stdout_pipe_does_not_panic_or_write_stderr() {
     let output = child.wait_with_output().unwrap();
     assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
     assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn init_hints_detected_rls_gucs_without_trusting_them() {
+    let temp = tempdir().unwrap();
+    copy_corpus_source(temp.path(), "safe_07_postgres_rls_enforced");
+
+    let output = run(authoof().arg("init").arg(temp.path()));
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("RLS policies reference session GUC(s): app.org_id"),
+        "init must surface detected RLS GUCs: {out}"
+    );
+    assert!(
+        out.contains("trusted_session_gucs"),
+        "init must name the policy field that resolves the GUC: {out}"
+    );
+
+    let draft = fs::read_to_string(temp.path().join("authoof.yaml")).unwrap();
+    assert!(draft.contains("# RLS policies reference session GUC(s): app.org_id"));
+    assert!(draft.contains("# trusted_session_gucs:"));
+    assert!(draft.contains("#   - 'app.org_id'"));
+    assert!(
+        !draft.contains("\ntrusted_session_gucs:"),
+        "init must not auto-trust detected RLS GUCs: {draft}"
+    );
+    let policy = PolicySpec::from_str(&draft).expect("draft must validate");
+    assert!(
+        policy.trusted_session_gucs.is_empty(),
+        "draft must leave trusted_session_gucs empty for explicit user opt-in"
+    );
+}
+
+#[test]
+fn empty_workspace_warns_and_bad_configs_have_actionable_help() {
+    let empty = tempdir().unwrap();
+    fs::write(
+        empty.path().join("authoof.yaml"),
+        "version: 1\nroles: [member, admin]\nadmin_role: admin\n",
+    )
+    .unwrap();
+    let output = run(authoof().arg("check").arg(empty.path()));
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let warning = stderr(&output);
+    assert!(
+        warning.contains("no FastAPI endpoints were discovered")
+            && warning.contains("authoof init"),
+        "empty workspace must not look like a silent clean pass: {warning}"
+    );
+    assert!(stdout(&output).contains("Proven Safe (UNSAT): 0"));
+    let json = run(authoof()
+        .arg("check")
+        .arg(empty.path())
+        .arg("--format")
+        .arg("json"));
+    assert_eq!(code(&json), 0);
+    assert!(stderr(&json).contains("no FastAPI endpoints were discovered"));
+    let parsed: Value = serde_json::from_str(&stdout(&json)).unwrap();
+    assert_eq!(parsed["summary"]["total"], json!(0));
+
+    let bad = tempdir().unwrap();
+    copy_corpus_source(bad.path(), SAFE_FIXTURE);
+    fs::write(bad.path().join("authoof.yaml"), "version: [not-valid\n").unwrap();
+    let invalid = run(authoof().arg("check").arg(bad.path()));
+    assert_eq!(code(&invalid), 2);
+    let message = stderr(&invalid);
+    assert!(
+        message.contains("invalid configuration"),
+        "stderr: {message}"
+    );
+    assert!(
+        message.contains("Fix the YAML syntax") && message.contains("authoof init"),
+        "invalid config help must be actionable: {message}"
+    );
+
+    let missing = run(authoof()
+        .arg("check")
+        .arg(corpus_dir(SAFE_FIXTURE))
+        .env("PATH", ""));
+    assert_eq!(code(&missing), 2);
+    let missing_message = stderr(&missing);
+    assert!(
+        missing_message.contains("z3")
+            && missing_message.contains("Install")
+            && missing_message.contains("help:"),
+        "missing solver must explain installation: {missing_message}"
+    );
 }

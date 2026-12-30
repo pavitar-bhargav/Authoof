@@ -151,18 +151,17 @@ fn parse_model_value(expr: &SExpr) -> Result<ModelValue, String> {
         },
         SExpr::StringLit(text) => Ok(ModelValue::String(text.clone())),
         SExpr::List(items) => {
-            if items.len() == 2 {
-                if let (SExpr::Atom(operator), SExpr::Atom(number)) = (&items[0], &items[1]) {
-                    if operator == "-" {
-                        let magnitude: i128 = number
-                            .parse()
-                            .map_err(|_| format!("invalid negative integer: {expr}"))?;
-                        let signed = -magnitude;
-                        let value = i64::try_from(signed)
-                            .map_err(|_| format!("integer out of range: {expr}"))?;
-                        return Ok(ModelValue::Int(value));
-                    }
-                }
+            if items.len() == 2
+                && let (SExpr::Atom(operator), SExpr::Atom(number)) = (&items[0], &items[1])
+                && operator == "-"
+            {
+                let magnitude: i128 = number
+                    .parse()
+                    .map_err(|_| format!("invalid negative integer: {expr}"))?;
+                let signed = -magnitude;
+                let value =
+                    i64::try_from(signed).map_err(|_| format!("integer out of range: {expr}"))?;
+                return Ok(ModelValue::Int(value));
             }
             Ok(ModelValue::Other(expr.to_string()))
         }

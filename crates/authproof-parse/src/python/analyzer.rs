@@ -6,10 +6,11 @@ use authproof_ir::{AuthGuard, DataAccess, Predicate, QueryOp, SessionGucBinding,
 use tree_sitter::Node;
 
 use super::ast;
-use super::context::ModuleCtx;
+use super::context::{self, ModuleCtx};
 use super::env::{LocalEnv, ModelInsert, QueryResult, QuerySpec, SqlText, VarKind};
 use super::guards;
 use super::params;
+use super::project::{AliasInfo, AliasRole, FunctionExport};
 use super::service;
 
 /// Accesses and unmodeled constructs discovered in one Route handler.
@@ -34,21 +35,21 @@ pub(crate) enum Value {
 }
 
 /// Expression and statement analyzer bound to a single module.
-pub(crate) struct Analyzer<'a, 'b> {
-    pub(super) ctx: &'a ModuleCtx<'a>,
-    pub(super) state: &'b mut HandlerAnalysis,
+pub(crate) struct Analyzer<'ctx, 'tree, 'state> {
+    pub(super) ctx: &'ctx ModuleCtx<'tree>,
+    pub(super) state: &'state mut HandlerAnalysis,
 }
 
-impl<'a, 'b> Analyzer<'a, 'b> {
-    fn new(ctx: &'a ModuleCtx<'a>, state: &'b mut HandlerAnalysis) -> Self {
+impl<'ctx, 'tree, 'state> Analyzer<'ctx, 'tree, 'state> {
+    fn new(ctx: &'ctx ModuleCtx<'tree>, state: &'state mut HandlerAnalysis) -> Self {
         Self { ctx, state }
     }
 
     /// Analyze a route handler body and return every observed data access.
     pub(crate) fn analyze_handler(
-        function: Node<'a>,
+        function: Node<'tree>,
         env: &mut LocalEnv,
-        ctx: &'a ModuleCtx<'a>,
+        ctx: &'ctx ModuleCtx<'tree>,
     ) -> HandlerAnalysis {
         let mut state = HandlerAnalysis::default();
         {
@@ -165,18 +166,18 @@ impl<'a, 'b> Analyzer<'a, 'b> {
 
     fn walk_body(
         &mut self,
-        container: Node<'a>,
+        container: Node<'tree>,
         env: &mut LocalEnv,
         depth: usize,
     ) -> Option<Value> {
         let mut cursor = container.walk();
-        let children: Vec<Node<'a>> = container.named_children(&mut cursor).collect();
+        let children: Vec<Node<'tree>> = container.named_children(&mut cursor).collect();
         let mut returned = None;
         for child in children {
-            if let Some(value) = self.walk_statement(child, env, depth) {
-                if returned.is_none() {
-                    returned = Some(value);
-                }
+            if let Some(value) = self.walk_statement(child, env, depth)
+                && returned.is_none()
+            {
+                returned = Some(value);
             }
         }
         returned
@@ -184,7 +185,7 @@ impl<'a, 'b> Analyzer<'a, 'b> {
 
     fn walk_statement(
         &mut self,
-        node: Node<'a>,
+        node: Node<'tree>,
         env: &mut LocalEnv,
         depth: usize,
     ) -> Option<Value> {
@@ -192,7 +193,7 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             "block" => self.walk_body(node, env, depth),
             "expression_statement" => {
                 let mut cursor = node.walk();
-                let expressions: Vec<Node<'a>> = node.named_children(&mut cursor).collect();
+                let expressions: Vec<Node<'tree>> = node.named_children(&mut cursor).collect();
                 for expression in expressions {
                     match expression.kind() {
                         "assignment" => self.walk_assignment(expression, env, depth),
@@ -232,7 +233,7 @@ impl<'a, 'b> Analyzer<'a, 'b> {
         }
     }
 
-    fn walk_if(&mut self, node: Node<'a>, env: &mut LocalEnv, depth: usize) -> Option<Value> {
+    fn walk_if(&mut self, node: Node<'tree>, env: &mut LocalEnv, depth: usize) -> Option<Value> {
         if let Some(condition) = node.child_by_field_name("condition") {
             self.eval_expr(condition, env, depth);
         }
@@ -253,10 +254,10 @@ impl<'a, 'b> Analyzer<'a, 'b> {
                 has_else = true;
             }
             let mut branch = base.clone();
-            if alternative.kind() == "elif_clause" {
-                if let Some(condition) = alternative.child_by_field_name("condition") {
-                    self.eval_expr(condition, &branch, depth);
-                }
+            if alternative.kind() == "elif_clause"
+                && let Some(condition) = alternative.child_by_field_name("condition")
+            {
+                self.eval_expr(condition, &branch, depth);
             }
             let value = self.walk_statement(alternative, &mut branch, depth);
             if returned.is_none() && value.is_some() {
@@ -271,7 +272,7 @@ impl<'a, 'b> Analyzer<'a, 'b> {
         returned
     }
 
-    fn merge_branches(&mut self, node: Node<'a>, env: &mut LocalEnv, branches: &[LocalEnv]) {
+    fn merge_branches(&mut self, node: Node<'tree>, env: &mut LocalEnv, branches: &[LocalEnv]) {
         if branches.is_empty() {
             return;
         }
@@ -287,7 +288,7 @@ impl<'a, 'b> Analyzer<'a, 'b> {
         self.merge_queries(node, env, branches);
     }
 
-    fn merge_queries(&mut self, node: Node<'a>, env: &mut LocalEnv, branches: &[LocalEnv]) {
+    fn merge_queries(&mut self, node: Node<'tree>, env: &mut LocalEnv, branches: &[LocalEnv]) {
         let names: BTreeSet<&str> = branches
             .iter()
             .flat_map(|branch| branch.queries.keys().map(String::as_str))
@@ -298,11 +299,11 @@ impl<'a, 'b> Analyzer<'a, 'b> {
                 .iter()
                 .map(|branch| branch.queries.get(name))
                 .collect();
-            if let Some(first) = values.first().and_then(|value| *value) {
-                if values.iter().all(|value| *value == Some(first)) {
-                    merged.insert(name.to_string(), first.clone());
-                    continue;
-                }
+            if let Some(first) = values.first().and_then(|value| *value)
+                && values.iter().all(|value| *value == Some(first))
+            {
+                merged.insert(name.to_string(), first.clone());
+                continue;
             }
             let diagnostic = self.note_at(
                 node,
@@ -362,7 +363,12 @@ impl<'a, 'b> Analyzer<'a, 'b> {
         env.queries = merged;
     }
 
-    fn walk_clause(&mut self, node: Node<'a>, env: &mut LocalEnv, depth: usize) -> Option<Value> {
+    fn walk_clause(
+        &mut self,
+        node: Node<'tree>,
+        env: &mut LocalEnv,
+        depth: usize,
+    ) -> Option<Value> {
         if let Some(consequence) = node.child_by_field_name("consequence") {
             return self.walk_statement(consequence, env, depth);
         }
@@ -371,30 +377,30 @@ impl<'a, 'b> Analyzer<'a, 'b> {
         }
         let mut returned = None;
         for block in Self::children_of(node, &["block"]) {
-            if let Some(value) = self.walk_body(block, env, depth) {
-                if returned.is_none() {
-                    returned = Some(value);
-                }
+            if let Some(value) = self.walk_body(block, env, depth)
+                && returned.is_none()
+            {
+                returned = Some(value);
             }
         }
         returned
     }
 
-    fn walk_try(&mut self, node: Node<'a>, env: &mut LocalEnv, depth: usize) -> Option<Value> {
+    fn walk_try(&mut self, node: Node<'tree>, env: &mut LocalEnv, depth: usize) -> Option<Value> {
         let mut returned = node
             .child_by_field_name("body")
             .and_then(|body| self.walk_statement(body, env, depth));
         for clause in Self::children_of(node, &["except_clause", "else_clause", "finally_clause"]) {
-            if let Some(value) = self.walk_statement(clause, env, depth) {
-                if returned.is_none() {
-                    returned = Some(value);
-                }
+            if let Some(value) = self.walk_statement(clause, env, depth)
+                && returned.is_none()
+            {
+                returned = Some(value);
             }
         }
         returned
     }
 
-    fn walk_with(&mut self, node: Node<'a>, env: &mut LocalEnv, depth: usize) -> Option<Value> {
+    fn walk_with(&mut self, node: Node<'tree>, env: &mut LocalEnv, depth: usize) -> Option<Value> {
         for item in Self::children_of(node, &["with_clause"]) {
             self.eval_with_clause(item, env, depth);
         }
@@ -402,14 +408,14 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             .and_then(|body| self.walk_statement(body, env, depth))
     }
 
-    fn walk_for(&mut self, node: Node<'a>, env: &mut LocalEnv, depth: usize) -> Option<Value> {
+    fn walk_for(&mut self, node: Node<'tree>, env: &mut LocalEnv, depth: usize) -> Option<Value> {
         if let Some(right) = node.child_by_field_name("right") {
             self.eval_expr(right, env, depth);
         }
-        if let Some(left) = node.child_by_field_name("left") {
-            if left.kind() == "identifier" {
-                env.clear(ast::text(left, self.ctx.source));
-            }
+        if let Some(left) = node.child_by_field_name("left")
+            && left.kind() == "identifier"
+        {
+            env.clear(ast::text(left, self.ctx.source));
         }
         let mut returned = node
             .child_by_field_name("body")
@@ -423,23 +429,23 @@ impl<'a, 'b> Analyzer<'a, 'b> {
         returned
     }
 
-    fn children_of(node: Node<'a>, kinds: &[&str]) -> Vec<Node<'a>> {
+    fn children_of(node: Node<'tree>, kinds: &[&str]) -> Vec<Node<'tree>> {
         let mut cursor = node.walk();
         node.named_children(&mut cursor)
             .filter(|child| kinds.contains(&child.kind()))
             .collect()
     }
 
-    fn eval_with_clause(&mut self, clause: Node<'a>, env: &mut LocalEnv, depth: usize) {
+    fn eval_with_clause(&mut self, clause: Node<'tree>, env: &mut LocalEnv, depth: usize) {
         let mut cursor = clause.walk();
-        let items: Vec<Node<'a>> = clause.named_children(&mut cursor).collect();
+        let items: Vec<Node<'tree>> = clause.named_children(&mut cursor).collect();
         for item in items {
             let value = item.child_by_field_name("value").unwrap_or(item);
             self.eval_expr(value, env, depth);
         }
     }
 
-    fn walk_assignment(&mut self, node: Node<'a>, env: &mut LocalEnv, depth: usize) {
+    fn walk_assignment(&mut self, node: Node<'tree>, env: &mut LocalEnv, depth: usize) {
         let Some(left) = node.child_by_field_name("left") else {
             return;
         };
@@ -459,7 +465,7 @@ impl<'a, 'b> Analyzer<'a, 'b> {
         }
     }
 
-    fn walk_augmented_assignment(&mut self, node: Node<'a>, env: &mut LocalEnv, depth: usize) {
+    fn walk_augmented_assignment(&mut self, node: Node<'tree>, env: &mut LocalEnv, depth: usize) {
         let Some(left) = node.child_by_field_name("left") else {
             return;
         };
@@ -471,7 +477,12 @@ impl<'a, 'b> Analyzer<'a, 'b> {
         }
     }
 
-    fn observe_attribute_mutation(&mut self, left: Node<'a>, statement: Node<'a>, env: &LocalEnv) {
+    fn observe_attribute_mutation(
+        &mut self,
+        left: Node<'tree>,
+        statement: Node<'tree>,
+        env: &LocalEnv,
+    ) {
         let Some((object, _)) = ast::attribute_parts(left, self.ctx.source) else {
             return;
         };
@@ -497,8 +508,8 @@ impl<'a, 'b> Analyzer<'a, 'b> {
 
     pub(super) fn eval_helper_call(
         &mut self,
-        call: Node<'a>,
-        helper: Node<'a>,
+        call: Node<'tree>,
+        helper: Node<'tree>,
         caller_env: &LocalEnv,
         depth: usize,
     ) -> Value {
@@ -513,11 +524,95 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             return Value::Other;
         }
         let mut helper_env = LocalEnv::default();
-        bind_helper_arguments(call, helper, caller_env, &mut helper_env, self, depth);
+        let helper_source = self.ctx.source;
+        bind_helper_arguments(
+            call,
+            helper,
+            caller_env,
+            &mut helper_env,
+            helper_source,
+            self,
+            depth,
+        );
         let Some(body) = helper.child_by_field_name("body") else {
             return Value::Other;
         };
         self.walk_body(body, &mut helper_env, depth + 1)
+            .unwrap_or(Value::Other)
+    }
+
+    /// Evaluate a call to a function imported from another module, sharing the
+    /// same handler analysis state so accesses are attributed to the endpoint.
+    pub(super) fn eval_external_helper_call(
+        &mut self,
+        call: Node<'tree>,
+        target: &FunctionExport,
+        caller_env: &LocalEnv,
+        depth: usize,
+    ) -> Value {
+        let name = ast::callee_name(call, self.ctx.source).unwrap_or_else(|| target.name.clone());
+        if depth >= 1 {
+            let note = self.note_at(
+                call,
+                &format!("helper call `{name}` exceeds one-hop resolution and cannot be modeled"),
+            );
+            self.push_note(note);
+            return Value::Other;
+        }
+        let Some(project) = self.ctx.project else {
+            let note = self.note_at(
+                call,
+                &format!("unresolved call to `{name}` cannot be modeled soundly"),
+            );
+            self.push_note(note);
+            return Value::Other;
+        };
+        let Some(source) = project.source(&target.file) else {
+            let note = self.note_at(
+                call,
+                &format!("helper `{name}` is defined in an unparsed module and cannot be modeled"),
+            );
+            self.push_note(note);
+            return Value::Other;
+        };
+        let Some(root) = project.root(&target.file) else {
+            return Value::Other;
+        };
+        let Some(helper) = context::collect_functions(root, source)
+            .get(&target.name)
+            .copied()
+        else {
+            let note = self.note_at(
+                call,
+                &format!("helper `{name}` could not be located in its source module"),
+            );
+            self.push_note(note);
+            return Value::Other;
+        };
+        let helper_ctx = context::build_with_project(
+            root,
+            source,
+            target.file.clone(),
+            self.ctx.policy,
+            project,
+        );
+        let mut helper_env = LocalEnv::default();
+        bind_helper_arguments(
+            call,
+            helper,
+            caller_env,
+            &mut helper_env,
+            source,
+            self,
+            depth,
+        );
+        let Some(body) = helper.child_by_field_name("body") else {
+            return Value::Other;
+        };
+        let state = &mut *self.state;
+        let mut nested = Analyzer::new(&helper_ctx, state);
+        nested
+            .walk_body(body, &mut helper_env, depth + 1)
             .unwrap_or(Value::Other)
     }
 }
@@ -539,18 +634,18 @@ fn merge_map<T: Clone + PartialEq>(
             .map(|branch| select(branch).get(name))
             .collect();
         let first = values.first().and_then(|value| *value);
-        if let Some(first) = first {
-            if values.iter().all(|value| *value == Some(first)) {
-                merged.insert(name.to_string(), first.clone());
-                continue;
-            }
+        if let Some(first) = first
+            && values.iter().all(|value| *value == Some(first))
+        {
+            merged.insert(name.to_string(), first.clone());
+            continue;
         }
         on_divergence(name);
     }
     *target = merged;
 }
 
-fn collect_function_references(body: Node<'_>, source: &str, analyzer: &mut Analyzer<'_, '_>) {
+fn collect_function_references(body: Node<'_>, source: &str, analyzer: &mut Analyzer<'_, '_, '_>) {
     ast::walk_tree(body, &mut |node| {
         if node.kind() != "call" {
             return;
@@ -597,19 +692,20 @@ fn bind_value(env: &mut LocalEnv, name: &str, value: Value) {
     }
 }
 
-fn bind_helper_arguments<'a>(
-    call: Node<'a>,
-    helper: Node<'a>,
+fn bind_helper_arguments<'ctx, 'tree, 'state>(
+    call: Node<'tree>,
+    helper: Node<'tree>,
     caller_env: &LocalEnv,
     helper_env: &mut LocalEnv,
-    analyzer: &mut Analyzer<'a, '_>,
+    helper_source: &str,
+    analyzer: &mut Analyzer<'ctx, 'tree, 'state>,
     depth: usize,
 ) {
     let parameters = params::function_parameters(helper);
-    let mut bindings: Vec<(String, Node<'a>)> = Vec::new();
+    let mut bindings: Vec<(String, Node<'tree>)> = Vec::new();
     for (index, argument) in ast::positional_args(call).into_iter().enumerate() {
         if let Some(parameter) = parameters.get(index) {
-            bindings.push((parameter.name(analyzer.ctx.source).to_string(), argument));
+            bindings.push((parameter.name(helper_source).to_string(), argument));
         }
     }
     for (name, value) in ast::keyword_args(call) {
@@ -636,7 +732,28 @@ pub(crate) fn build_handler_env(
         let dependency = guards::dependency_calls_in(parameter.node, ctx.source)
             .into_iter()
             .next();
-        let kind = if let Some(dependency) = dependency {
+        let mut alias_kind = None;
+        if let Some(alias) = parameter_alias(&parameter, ctx) {
+            for guard in &alias.guards {
+                if !parameter_guards.contains(guard) {
+                    parameter_guards.push(guard.clone());
+                }
+            }
+            alias_kind = match &alias.role {
+                AliasRole::User => Some(VarKind::User),
+                AliasRole::Session { uses_service_role } => Some(VarKind::DbSession {
+                    uses_service_role: *uses_service_role,
+                }),
+                AliasRole::Body => Some(VarKind::Body),
+                AliasRole::Unknown => alias
+                    .dependency
+                    .as_ref()
+                    .map(|target| classify_dependency_target(target, &parameter_guards, ctx)),
+            };
+        }
+        let kind = if let Some(kind) = alias_kind {
+            kind
+        } else if let Some(dependency) = dependency {
             classify_dependency(dependency, &parameter_guards, ctx)
         } else if path_params.contains(&name) || parameter_is_path(parameter.default, ctx.source) {
             VarKind::PathParam(name.clone())
@@ -655,6 +772,22 @@ pub(crate) fn build_handler_env(
     (env, guards_out)
 }
 
+fn parameter_alias<'a>(
+    parameter: &params::Parameter<'_>,
+    ctx: &'a ModuleCtx<'_>,
+) -> Option<&'a AliasInfo> {
+    let type_node = parameter.type_node?;
+    let text = ast::text(type_node, ctx.source).trim();
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    if !(first == '_' || first.is_alphabetic())
+        || !chars.all(|character| character == '_' || character.is_alphanumeric())
+    {
+        return None;
+    }
+    ctx.aliases.get(text)
+}
+
 fn dedup_guards(target: &mut Vec<AuthGuard>, extra: &mut Vec<AuthGuard>) {
     for guard in extra.drain(..) {
         if !target.contains(&guard) {
@@ -671,6 +804,14 @@ fn classify_dependency(
     let Some(target) = guards::dependency_target(dependency, ctx.source) else {
         return VarKind::Other;
     };
+    classify_dependency_target(&target, parameter_guards, ctx)
+}
+
+fn classify_dependency_target(
+    target: &guards::DependencyTarget,
+    parameter_guards: &[AuthGuard],
+    ctx: &ModuleCtx<'_>,
+) -> VarKind {
     let service = ctx.service_functions.contains(&target.full)
         || ctx.service_functions.contains(&target.short)
         || service::looks_like_service_name(&target.full)
@@ -715,10 +856,10 @@ fn parameter_is_session(type_node: Option<Node<'_>>, source: &str) -> bool {
 }
 
 fn parameter_is_body(parameter: &params::Parameter<'_>, ctx: &ModuleCtx<'_>) -> bool {
-    if let Some(default) = parameter.default {
-        if default_callee(default, ctx.source).is_some_and(|callee| callee == "Body") {
-            return true;
-        }
+    if let Some(default) = parameter.default
+        && default_callee(default, ctx.source).is_some_and(|callee| callee == "Body")
+    {
+        return true;
     }
     if let Some(type_node) = parameter.type_node {
         let mut found = false;

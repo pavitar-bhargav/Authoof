@@ -64,6 +64,10 @@ fn check_with_cache_writes_and_reuses_disk_cache() {
     let report: Value = serde_json::from_str(&stdout(&first)).unwrap();
     assert_eq!(report["summary"]["violations"], 1);
     assert_eq!(report["summary"]["total"], 1);
+    assert_eq!(report["summary"]["cache"]["hits"], 0);
+    assert_eq!(report["summary"]["cache"]["misses"], 1);
+    assert!(report["summary"]["parse_ms"].is_u64());
+    assert!(report["summary"]["verify_ms"].is_u64());
     let cache: Value = serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
     assert_eq!(cache["version"], 1);
     let entries = cache["entries"].as_object().unwrap();
@@ -93,7 +97,17 @@ fn check_with_cache_writes_and_reuses_disk_cache() {
         second_report["summary"]["total"],
         report["summary"]["total"]
     );
+    assert_eq!(second_report["summary"]["cache"]["hits"], 1);
+    assert_eq!(second_report["summary"]["cache"]["misses"], 0);
     assert_eq!(fs::read(&cache_path).unwrap(), cache_bytes);
+
+    let human = run(authoof().arg("check").arg(temp.path()).arg("--cache"));
+    assert_eq!(code(&human), 1, "stderr: {}", stderr(&human));
+    assert!(
+        stdout(&human).contains("Cache: 1 hit(s), 0 miss(es)"),
+        "{}",
+        stdout(&human)
+    );
 
     // Editing the endpoint IR invalidates the on-disk entry and re-verifies.
     let app_path = temp.path().join("app.py");
@@ -108,5 +122,8 @@ fn check_with_cache_writes_and_reuses_disk_cache() {
     assert_eq!(code(&third), 1, "stderr: {}", stderr(&third));
     let updated: Value = serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
     assert_eq!(updated["entries"].as_object().unwrap().len(), 2);
+    let third_report: Value = serde_json::from_str(&stdout(&third)).unwrap();
+    assert_eq!(third_report["summary"]["cache"]["hits"], 0);
+    assert_eq!(third_report["summary"]["cache"]["misses"], 1);
     assert!(!temp.path().join(BASELINE_FILE).exists());
 }

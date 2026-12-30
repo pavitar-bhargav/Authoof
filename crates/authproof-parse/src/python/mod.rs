@@ -7,44 +7,71 @@ mod env;
 mod expr;
 mod guards;
 mod guc;
+mod imperative_routes;
 mod params;
 mod predicate;
+mod project;
+mod route_methods;
+mod route_routers;
 mod routes;
-
-pub(crate) use routes::ExtractedEndpoint;
 mod service;
 
-use std::path::Path;
+pub(crate) use routes::ExtractedEndpoint;
 
-use authproof_ir::{EndpointIr, PolicySpec};
-use tree_sitter::{Node, Parser};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use authproof_ir::PolicySpec;
+use tree_sitter::{Node, Parser, Tree};
 
 use crate::ParseError;
 
-/// Parse one Python source file and extract every `FastAPI` endpoint.
-pub(crate) fn extract_file(
-    path: &Path,
-    source: &str,
-    policy: &PolicySpec,
-) -> Result<Vec<EndpointIr>, ParseError> {
-    let extraction = extract_file_detailed(path, source, policy)?;
-    Ok(extraction
-        .endpoints
-        .into_iter()
-        .map(|extracted| extracted.endpoint)
-        .collect())
+/// One Python source file supplied to workspace-wide project resolution.
+pub(crate) struct ModuleInput {
+    pub relative: PathBuf,
+    pub source: String,
+    /// `None` when an unrelated context module failed to parse; the file still
+    /// occupies its module name but contributes no resolvable symbols.
+    pub tree: Option<Tree>,
 }
 
-/// Parse one Python source file and retain router metadata for workspace-level
-/// soundness checks.
-pub(crate) fn extract_file_detailed(
-    path: &Path,
-    source: &str,
+/// Endpoints emitted per target file plus workspace-level router notes.
+pub(crate) struct ProjectExtraction {
+    pub endpoints: BTreeMap<PathBuf, Vec<ExtractedEndpoint>>,
+    pub router_notes: Vec<String>,
+}
+
+/// Resolve cross-file Python context and extract endpoints, optionally only for
+/// one target module in single-file mode.
+pub(crate) fn extract_project(
+    inputs: Vec<ModuleInput>,
     policy: &PolicySpec,
-) -> Result<routes::RouteExtraction, ParseError> {
-    let tree = parse_tree(path, source)?;
-    let ctx = context::build(tree.root_node(), source, path.to_path_buf(), policy);
-    Ok(routes::extract(tree.root_node(), &ctx))
+    emit_only: Option<&Path>,
+) -> ProjectExtraction {
+    let project = project::ProjectIndex::build(inputs, policy);
+    let emit = emit_only.map(Path::to_path_buf);
+    let mut endpoints = BTreeMap::new();
+    for file in project.files() {
+        if emit.as_ref().is_some_and(|target| target != &file) {
+            continue;
+        }
+        let Some(root) = project.root(&file) else {
+            continue;
+        };
+        let Some(source) = project.source(&file) else {
+            continue;
+        };
+        let ctx = context::build_with_project(root, source, file.clone(), policy, &project);
+        let mut extracted = routes::extract_module(root, &ctx, &project);
+        extracted.extend(imperative_routes::extract_module(root, &ctx));
+        if !extracted.is_empty() {
+            endpoints.insert(file, extracted);
+        }
+    }
+    ProjectExtraction {
+        endpoints,
+        router_notes: project.unresolved_includes().to_vec(),
+    }
 }
 
 /// Parse one Python source file into a syntax tree, rejecting syntax errors.
@@ -115,10 +142,10 @@ fn first_error_node(node: Node<'_>) -> Option<Node<'_>> {
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if child.has_error() || child.is_missing() {
-            if let Some(found) = first_error_node(child) {
-                return Some(found);
-            }
+        if (child.has_error() || child.is_missing())
+            && let Some(found) = first_error_node(child)
+        {
+            return Some(found);
         }
     }
     None
