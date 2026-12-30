@@ -11,6 +11,8 @@ mod discover;
 mod python;
 mod sql;
 
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -116,7 +118,8 @@ pub enum ParseError {
 /// Endpoints are ordered by source location and id; tables are ordered by name;
 /// security-definer functions are sorted and deduplicated. SQL files outside
 /// migration directories are applied before files inside them, and each group
-/// is ordered by relative path.
+/// is ordered by relative path; ambiguous migration ordering and overlapping
+/// top-level/migration schema changes are surfaced as unmodeled notes.
 pub fn parse_workspace(root: &Path, policy: &PolicySpec) -> Result<WorkspaceIr, ParseError> {
     parse_workspace_with_options(root, policy, &ParseOptions::default())
 }
@@ -164,13 +167,17 @@ pub fn parse_file_with_schemas_with_options(
 
 fn extract_files(files: &mut [SourceFile], policy: &PolicySpec) -> Result<WorkspaceIr, ParseError> {
     files.sort_by(compare_source_files);
+    let ordering_note = migration_ordering_note(files);
     let results: Vec<Result<FileExtraction, ParseError>> = files
         .par_iter()
         .map(|file| extract_file(file, policy))
         .collect();
     let mut accumulator = Accumulator::default();
-    for result in results {
-        accumulator.add(result?);
+    for (file, result) in files.iter().zip(results) {
+        accumulator.add(result?, in_migrations_path(&file.relative));
+    }
+    if let Some(note) = ordering_note {
+        accumulator.add_schema_note(note);
     }
     Ok(accumulator.finish())
 }
@@ -279,12 +286,62 @@ fn compare_source_files(left: &SourceFile, right: &SourceFile) -> std::cmp::Orde
 }
 
 fn source_order_key(file: &SourceFile) -> (u8, &Path) {
-    let in_migrations = file.relative.components().any(|component| {
+    (
+        u8::from(in_migrations_path(&file.relative)),
+        file.relative.as_path(),
+    )
+}
+
+fn in_migrations_path(path: &Path) -> bool {
+    path.components().any(|component| {
         component.as_os_str().to_str().is_some_and(|name| {
             name.eq_ignore_ascii_case("migrations") || name.eq_ignore_ascii_case("migration")
         })
-    });
-    (u8::from(in_migrations), file.relative.as_path())
+    })
+}
+
+fn migration_ordering_note(files: &[SourceFile]) -> Option<String> {
+    let mut by_directory: BTreeMap<&Path, Vec<&SourceFile>> = BTreeMap::new();
+    for file in files {
+        if matches!(file.kind, SourceKind::Sql) && in_migrations_path(&file.relative) {
+            let directory = file.relative.parent().unwrap_or_else(|| Path::new(""));
+            by_directory.entry(directory).or_default().push(file);
+        }
+    }
+    for group in by_directory.values() {
+        for (index, left) in group.iter().enumerate() {
+            let Some(left_prefix) = numeric_prefix(&left.relative) else {
+                continue;
+            };
+            for right in &group[index + 1..] {
+                let Some(right_prefix) = numeric_prefix(&right.relative) else {
+                    continue;
+                };
+                if compare_numeric_prefixes(left_prefix, right_prefix) != Ordering::Less {
+                    return Some(format!(
+                        "migration file ordering is ambiguous between `{}` and `{}`: lexical order conflicts with (or does not resolve) their numeric prefixes, so the applied schema depends on migration order",
+                        left.relative.display(),
+                        right.relative.display()
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn numeric_prefix(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let length = name.bytes().take_while(u8::is_ascii_digit).count();
+    if length == 0 {
+        return None;
+    }
+    let trimmed = name[..length].trim_start_matches('0');
+    Some(if trimmed.is_empty() { "0" } else { trimmed })
+}
+
+fn compare_numeric_prefixes(left: &str, right: &str) -> Ordering {
+    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
 }
 
 fn source_kind(path: &Path) -> Option<SourceKind> {

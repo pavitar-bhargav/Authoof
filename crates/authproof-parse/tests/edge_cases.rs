@@ -1275,3 +1275,177 @@ CREATE POLICY tenant ON invoices USING (org_id = 1);
     let ir = workspace.parse(POLICY_YAML).unwrap();
     assert_eq!(single_endpoint(&ir).unmodeled_notes, Vec::<String>::new());
 }
+
+#[test]
+fn unpadded_migration_numeric_order_ambiguity_is_unmodeled() {
+    let workspace = Workspace::new("migration-numeric-order");
+    workspace.write(
+        "app.py",
+        "\
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get(\"/notes\")
+def list_notes():
+    return []
+",
+    );
+    workspace.write(
+        "migrations/01_init.sql",
+        "\
+CREATE TABLE notes (id integer, org_id integer);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON notes USING (org_id = 1);
+",
+    );
+    workspace.write(
+        "migrations/2_tighten.sql",
+        "ALTER POLICY p ON notes USING (org_id = 2);\n",
+    );
+    workspace.write(
+        "migrations/10_loosen.sql",
+        "ALTER POLICY p ON notes USING (true);\n",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    let notes = &single_endpoint(&ir).unmodeled_notes;
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("migration file ordering is ambiguous")),
+        "expected migration ordering ambiguity note, got {notes:?}"
+    );
+}
+
+#[test]
+fn equal_numeric_migration_prefixes_are_ambiguous() {
+    let workspace = Workspace::new("migration-equal-prefix");
+    workspace.write(
+        "app.py",
+        "\
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get(\"/notes\")
+def list_notes():
+    return []
+",
+    );
+    workspace.write(
+        "migrations/001_a.sql",
+        "CREATE TABLE notes (id integer, org_id integer);\n",
+    );
+    workspace.write(
+        "migrations/001_b.sql",
+        "ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    let notes = &single_endpoint(&ir).unmodeled_notes;
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("migration file ordering is ambiguous")),
+        "expected migration ordering ambiguity note, got {notes:?}"
+    );
+}
+
+#[test]
+fn drop_table_and_recreate_resets_rls_state() {
+    let workspace = Workspace::new("drop-table-recreate");
+    workspace.write(
+        "migrations/001_init.sql",
+        "\
+CREATE TABLE notes (id integer, org_id integer, body text);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON notes USING (org_id = 1);
+",
+    );
+    workspace.write(
+        "migrations/002_recreate.sql",
+        "\
+DROP TABLE notes;
+CREATE TABLE notes (id integer, org_id integer);
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    let table = find_table(&ir, "notes");
+    assert!(!table.rls_enabled);
+    assert_eq!(table.policies, []);
+    assert_eq!(table.columns, vec!["id", "org_id"]);
+}
+
+#[test]
+fn dropped_table_is_removed_when_not_recreated() {
+    let workspace = Workspace::new("drop-table-only");
+    workspace.write(
+        "migrations/001_init.sql",
+        "\
+CREATE TABLE notes (id integer, org_id integer);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+",
+    );
+    workspace.write("migrations/002_drop.sql", "DROP TABLE notes;\n");
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert!(
+        ir.tables.is_empty(),
+        "dropped table must not remain: {:?}",
+        ir.tables
+    );
+}
+
+#[test]
+fn mixed_top_level_and_migration_schema_overlap_is_unmodeled() {
+    let workspace = Workspace::new("mixed-schema-overlap");
+    workspace.write(
+        "app.py",
+        "\
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get(\"/notes\")
+def list_notes():
+    return []
+",
+    );
+    workspace.write(
+        "schema.sql",
+        "\
+CREATE TABLE notes (id integer, org_id integer);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON notes USING (org_id = 1);
+",
+    );
+    workspace.write(
+        "migrations/001_loosen.sql",
+        "ALTER POLICY p ON notes USING (true);\n",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    let notes = &single_endpoint(&ir).unmodeled_notes;
+    assert!(
+        notes.iter().any(|note| {
+            note.contains("table `notes`")
+                && note.contains("top-level SQL files")
+                && note.contains("migration files")
+        }),
+        "expected mixed schema ordering note, got {notes:?}"
+    );
+}
+
+#[test]
+fn procedure_security_definer_fails_closed_as_parse_error() {
+    let workspace = Workspace::new("procedure-definer");
+    workspace.write(
+        "schema.sql",
+        "CREATE PROCEDURE bypass_tenant() LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN END $$;\n",
+    );
+    let error = workspace.parse(POLICY_YAML).unwrap_err();
+    match error {
+        ParseError::Sql { path, message, .. } => {
+            assert_eq!(path, PathBuf::from("schema.sql"));
+            assert_ne!(message, "");
+        }
+        other => panic!("expected Sql parse error, got {other:?}"),
+    }
+}

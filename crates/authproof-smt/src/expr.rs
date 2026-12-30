@@ -322,17 +322,9 @@ impl<'a> QueryBuilder<'a> {
                     // Why: on a tenant table, only the configured tenant/owner
                     // columns may map to the shared base symbols. Other columns
                     // such as a literal `org_id` are unrelated data and must not
-                    // be mistaken for tenant predicates.
-                    let sanitized = sanitize(column);
-                    let generic = format!("resource_{sanitized}");
-                    let name = if matches!(
-                        generic.as_str(),
-                        "resource_org_id" | "resource_owner_id" | "resource_id"
-                    ) {
-                        format!("resource_col_{sanitized}")
-                    } else {
-                        generic
-                    };
+                    // be mistaken for tenant predicates or collide with other
+                    // column names.
+                    let name = format!("resource_col_{}", sanitize(column));
                     self.declare_extra(&name, is_identifier(column));
                     return name;
                 }

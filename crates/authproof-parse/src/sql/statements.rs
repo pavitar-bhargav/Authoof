@@ -6,7 +6,7 @@ use std::path::Path;
 use authproof_ir::{Predicate, QueryOp, RlsPolicy, SourceSpan};
 use sqlparser::ast::{
     AlterPolicyOperation, AlterTableOperation, CreatePolicyCommand, CreatePolicyType, ObjectName,
-    Owner, Statement,
+    ObjectType, Owner, Statement,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -44,15 +44,21 @@ pub(crate) enum PolicyChange {
     },
 }
 
-/// A table's changes from one SQL file; `None` means the file did not touch
-/// that RLS flag, so merging older migrations preserves their state.
+/// Ordered schema event for one table within a SQL file.
+#[derive(Debug)]
+pub(crate) enum TableEvent {
+    Create { columns: Vec<String> },
+    Drop,
+    SetRlsEnabled(bool),
+    SetRlsForced(bool),
+    Policy(Box<PolicyChange>),
+}
+
+/// One table's schema events from a SQL file, in statement order.
 #[derive(Debug)]
 pub(crate) struct TableDelta {
     pub name: String,
-    pub columns: Vec<String>,
-    pub rls_enabled: Option<bool>,
-    pub rls_forced: Option<bool>,
-    pub policy_changes: Vec<PolicyChange>,
+    pub events: Vec<TableEvent>,
     pub span: SourceSpan,
 }
 
@@ -88,6 +94,11 @@ fn apply_statement(
     match statement {
         Statement::CreateTable(create) => apply_create_table(create, chunk, path, tables),
         Statement::AlterTable(alter) => apply_alter_table(alter, chunk, path, tables),
+        Statement::Drop {
+            object_type: ObjectType::Table,
+            names,
+            ..
+        } => apply_drop_table(names, chunk, path, tables),
         Statement::CreatePolicy(policy) => apply_create_policy(policy, chunk, path, tables),
         Statement::AlterPolicy(alter) => apply_alter_policy(alter, chunk, path, tables),
         Statement::DropPolicy(policy) => apply_drop_policy(policy, chunk, path, tables),
@@ -107,11 +118,27 @@ fn apply_create_table(
     let Some(name) = object_name_last(&create.name) else {
         return;
     };
+    let columns = create
+        .columns
+        .iter()
+        .map(|column| column.name.value.clone())
+        .collect();
     let table = ensure_table(tables, &name, chunk_span(chunk, path));
-    for column in &create.columns {
-        if !table.columns.contains(&column.name.value) {
-            table.columns.push(column.name.value.clone());
-        }
+    table.events.push(TableEvent::Create { columns });
+}
+
+fn apply_drop_table(
+    names: &[ObjectName],
+    chunk: &SqlChunk<'_>,
+    path: &Path,
+    tables: &mut BTreeMap<String, TableDelta>,
+) {
+    for name in names {
+        let Some(name) = object_name_last(name) else {
+            continue;
+        };
+        let table = ensure_table(tables, &name, chunk_span(chunk, path));
+        table.events.push(TableEvent::Drop);
     }
 }
 
@@ -126,13 +153,14 @@ fn apply_alter_table(
     };
     let table = ensure_table(tables, &name, chunk_span(chunk, path));
     for operation in &alter.operations {
-        match operation {
-            AlterTableOperation::EnableRowLevelSecurity => table.rls_enabled = Some(true),
-            AlterTableOperation::ForceRowLevelSecurity => table.rls_forced = Some(true),
-            AlterTableOperation::DisableRowLevelSecurity => table.rls_enabled = Some(false),
-            AlterTableOperation::NoForceRowLevelSecurity => table.rls_forced = Some(false),
-            _ => {}
-        }
+        let event = match operation {
+            AlterTableOperation::EnableRowLevelSecurity => TableEvent::SetRlsEnabled(true),
+            AlterTableOperation::ForceRowLevelSecurity => TableEvent::SetRlsForced(true),
+            AlterTableOperation::DisableRowLevelSecurity => TableEvent::SetRlsEnabled(false),
+            AlterTableOperation::NoForceRowLevelSecurity => TableEvent::SetRlsForced(false),
+            _ => continue,
+        };
+        table.events.push(event);
     }
 }
 
@@ -163,16 +191,20 @@ fn apply_create_policy(
     let is_permissive = !matches!(policy.policy_type, Some(CreatePolicyType::Restrictive));
     let span = chunk_span(chunk, path);
     let table = ensure_table(tables, &table_name, span.clone());
-    table.policy_changes.push(PolicyChange::Upsert(RlsPolicy {
-        name: policy.name.value.clone(),
-        table: table_name,
-        command,
-        using_expr,
-        with_check_expr,
-        is_permissive,
-        roles: policy_roles(policy.to.as_deref()),
-        span,
-    }));
+    table
+        .events
+        .push(TableEvent::Policy(Box::new(PolicyChange::Upsert(
+            RlsPolicy {
+                name: policy.name.value.clone(),
+                table: table_name,
+                command,
+                using_expr,
+                with_check_expr,
+                is_permissive,
+                roles: policy_roles(policy.to.as_deref()),
+                span,
+            },
+        ))));
 }
 
 fn apply_alter_policy(
@@ -188,10 +220,12 @@ fn apply_alter_policy(
     let table = ensure_table(tables, &table_name, span.clone());
     match &alter.operation {
         AlterPolicyOperation::Rename { new_name } => {
-            table.policy_changes.push(PolicyChange::Rename {
-                from: alter.name.value.clone(),
-                to: new_name.value.clone(),
-            });
+            table
+                .events
+                .push(TableEvent::Policy(Box::new(PolicyChange::Rename {
+                    from: alter.name.value.clone(),
+                    to: new_name.value.clone(),
+                })));
         }
         AlterPolicyOperation::Apply {
             to,
@@ -204,13 +238,15 @@ fn apply_alter_policy(
             let with_check_expr = with_check
                 .as_ref()
                 .map(|expr| lower_sql_predicate(expr, &table_name));
-            table.policy_changes.push(PolicyChange::Alter {
-                name: alter.name.value.clone(),
-                using_expr,
-                with_check_expr,
-                roles: to.as_deref().map(|owners| policy_roles(Some(owners))),
-                span,
-            });
+            table
+                .events
+                .push(TableEvent::Policy(Box::new(PolicyChange::Alter {
+                    name: alter.name.value.clone(),
+                    using_expr,
+                    with_check_expr,
+                    roles: to.as_deref().map(|owners| policy_roles(Some(owners))),
+                    span,
+                })));
         }
     }
 }
@@ -225,10 +261,12 @@ fn apply_drop_policy(
         return;
     };
     let table = ensure_table(tables, &table_name, chunk_span(chunk, path));
-    table.policy_changes.push(PolicyChange::Remove {
-        name: policy.name.value.clone(),
-        if_exists: policy.if_exists,
-    });
+    table
+        .events
+        .push(TableEvent::Policy(Box::new(PolicyChange::Remove {
+            name: policy.name.value.clone(),
+            if_exists: policy.if_exists,
+        })));
 }
 
 fn ensure_table<'a>(
@@ -240,10 +278,7 @@ fn ensure_table<'a>(
         .entry(name.to_string())
         .or_insert_with(|| TableDelta {
             name: name.to_string(),
-            columns: Vec::new(),
-            rls_enabled: None,
-            rls_forced: None,
-            policy_changes: Vec::new(),
+            events: Vec::new(),
             span,
         })
 }

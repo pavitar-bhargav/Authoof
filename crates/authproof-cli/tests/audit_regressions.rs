@@ -1046,3 +1046,126 @@ LANGUAGE sql SECURITY INVOKER AS $$ SELECT 1 $$;
         "references SECURITY DEFINER function 'audit' which may bypass RLS",
     );
 }
+
+#[test]
+fn out_argument_overload_does_not_clear_security_definer() {
+    let app = app_source(
+        "",
+        "\
+@app.get(\"/api/invoices\")
+def get_invoices(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    _ = func.f(1)
+    return db.execute(select(Invoice).where(Invoice.org_id == user.org_id)).all()
+",
+    );
+    let schema = format!(
+        "{BASE_SCHEMA}\
+CREATE FUNCTION public.f(IN a integer, OUT b integer) RETURNS integer
+LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;
+CREATE OR REPLACE FUNCTION public.f(integer, integer) RETURNS integer
+LANGUAGE sql SECURITY INVOKER AS $$ SELECT 1 $$;
+"
+    );
+    let (workspace, outcome) = verify(&app, &schema, BASE_POLICY);
+    assert_eq!(workspace.security_definer_functions, vec!["f"]);
+    assert_not_proven_safe(&outcome);
+    assert_unmodeled_contains(
+        &outcome,
+        "references SECURITY DEFINER function 'f' which may bypass RLS",
+    );
+}
+
+#[test]
+fn quoted_raw_sql_security_definer_reference_is_unmodeled() {
+    let app = app_source(
+        "",
+        "\
+@app.get(\"/api/invoices\")
+def get_invoices(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    db.execute(text(\"SELECT \\\"public\\\".\\\"bypass_tenant\\\"()\"))
+    return db.execute(select(Invoice).where(Invoice.org_id == user.org_id)).all()
+",
+    );
+    let schema = format!(
+        "{BASE_SCHEMA}\
+CREATE FUNCTION public.bypass_tenant() RETURNS integer
+LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;
+"
+    );
+    let (workspace, outcome) = verify(&app, &schema, BASE_POLICY);
+    assert!(
+        workspace.endpoints[0]
+            .referenced_functions
+            .iter()
+            .any(|name| name == "bypass_tenant"),
+        "quoted SQL function reference must be tracked: {:?}",
+        workspace.endpoints[0].referenced_functions
+    );
+    assert_not_proven_safe(&outcome);
+    assert_unmodeled_contains(
+        &outcome,
+        "references SECURITY DEFINER function 'bypass_tenant' which may bypass RLS",
+    );
+}
+
+#[test]
+fn current_schema_dump_plus_historical_migration_is_unmodeled_not_safe() {
+    let app = app_source(
+        "",
+        "\
+@app.get(\"/api/notes/{note_id}\")
+def get_note(
+    note_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    db.execute(
+        text(\"SELECT set_config('app.tenant_id', :tenant_id, true)\"),
+        {\"tenant_id\": str(user.org_id)},
+    )
+    return db.execute(
+        select(Note).where(Note.id == note_id)
+    ).scalar_one_or_none()
+",
+    );
+    let dump_schema = "\
+CREATE TABLE notes (
+    id SERIAL PRIMARY KEY,
+    org_id INTEGER NOT NULL,
+    owner_id INTEGER NOT NULL,
+    body TEXT NOT NULL
+);
+
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY notes_tenant_isolation ON notes
+    USING (true)
+    WITH CHECK (true);
+";
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("app.py"), app).unwrap();
+    fs::write(dir.path().join("schema.sql"), dump_schema).unwrap();
+    fs::create_dir_all(dir.path().join("migrations")).unwrap();
+    fs::write(
+        dir.path().join("migrations/001_init.sql"),
+        "\
+ALTER POLICY notes_tenant_isolation ON notes
+    USING (org_id = current_setting('app.tenant_id')::int)
+    WITH CHECK (org_id = current_setting('app.tenant_id')::int);
+",
+    )
+    .unwrap();
+    let policy = PolicySpec::from_str(BASE_POLICY).unwrap();
+    let workspace = parse_workspace(dir.path(), &policy).unwrap();
+    let report = verify_workspace(&workspace, &policy).unwrap();
+    let outcome = &report.verdicts[0].outcome;
+    assert_not_proven_safe(outcome);
+    assert_unmodeled_contains(outcome, "top-level SQL files");
+    assert_unmodeled_contains(outcome, "migration files");
+}

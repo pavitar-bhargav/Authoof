@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-use authproof_ir::{EndpointIr, PolicySpec, TableSchema, WorkspaceIr};
+use authproof_ir::{EndpointIr, PolicySpec, SourceSpan, TableSchema, WorkspaceIr};
 
 use crate::python;
 use crate::sql::{
-    self, FunctionChange, FunctionIdentity, PolicyChange, SqlExtraction, TableDelta,
+    self, FunctionChange, FunctionIdentity, PolicyChange, SqlExtraction, TableDelta, TableEvent,
     args_may_overlap,
 };
 use crate::{ParseError, SourceFile, SourceKind};
@@ -59,12 +59,37 @@ pub(crate) struct Accumulator {
     schema_notes: Vec<String>,
     tables: BTreeMap<String, TableSchema>,
     security_definer_functions: BTreeSet<FunctionIdentity>,
+    non_migration_objects: BTreeSet<String>,
+    migration_objects: BTreeSet<String>,
 }
 
 impl Accumulator {
-    pub(crate) fn add(&mut self, extraction: FileExtraction) {
+    pub(crate) fn add_schema_note(&mut self, note: String) {
+        self.schema_notes.push(note);
+    }
+
+    pub(crate) fn add(&mut self, extraction: FileExtraction, in_migrations: bool) {
         self.endpoints.extend(extraction.endpoints);
         self.router_notes.extend(extraction.router_notes);
+        let objects = if in_migrations {
+            &mut self.migration_objects
+        } else {
+            &mut self.non_migration_objects
+        };
+        for table in &extraction.tables {
+            objects.insert(format!("table `{}`", table.name));
+        }
+        for change in &extraction.function_changes {
+            match change {
+                FunctionChange::SetDefiner { function, .. } => {
+                    objects.insert(format!("function `{}`", function.name));
+                }
+                FunctionChange::Rename { from, to } => {
+                    objects.insert(format!("function `{}`", from.name));
+                    objects.insert(format!("function `{to}`"));
+                }
+            }
+        }
         for table in extraction.tables {
             self.merge_table(table);
         }
@@ -107,46 +132,49 @@ impl Accumulator {
     }
 
     fn merge_table(&mut self, delta: TableDelta) {
-        let TableDelta {
-            name,
-            columns,
-            rls_enabled,
-            rls_forced,
-            policy_changes,
-            span,
-        } = delta;
-        let existing = self
-            .tables
-            .entry(name.clone())
-            .or_insert_with(|| TableSchema {
-                name,
-                columns: Vec::new(),
-                rls_enabled: false,
-                rls_forced: false,
-                policies: Vec::new(),
-                span,
-            });
-        for column in columns {
-            if !existing.columns.contains(&column) {
-                existing.columns.push(column);
-            }
-        }
-        if let Some(enabled) = rls_enabled {
-            existing.rls_enabled = enabled;
-        }
-        if let Some(forced) = rls_forced {
-            existing.rls_forced = forced;
-        }
+        let TableDelta { name, events, span } = delta;
         let mut notes = Vec::new();
-        for change in policy_changes {
-            if let Some(note) = apply_policy_change(existing, change) {
-                notes.push(note);
+        for event in events {
+            match event {
+                TableEvent::Create { columns } => {
+                    let table = ensure_table(&mut self.tables, &name, &span);
+                    for column in columns {
+                        if !table.columns.contains(&column) {
+                            table.columns.push(column);
+                        }
+                    }
+                }
+                TableEvent::Drop => {
+                    self.tables.remove(&name);
+                }
+                TableEvent::SetRlsEnabled(enabled) => {
+                    ensure_table(&mut self.tables, &name, &span).rls_enabled = enabled;
+                }
+                TableEvent::SetRlsForced(forced) => {
+                    ensure_table(&mut self.tables, &name, &span).rls_forced = forced;
+                }
+                TableEvent::Policy(change) => {
+                    let table = ensure_table(&mut self.tables, &name, &span);
+                    if let Some(note) = apply_policy_change(table, *change) {
+                        notes.push(note);
+                    }
+                }
             }
         }
         self.schema_notes.extend(notes);
     }
 
     pub(crate) fn finish(mut self) -> WorkspaceIr {
+        let overlapping: Vec<String> = self
+            .non_migration_objects
+            .intersection(&self.migration_objects)
+            .cloned()
+            .collect();
+        for object in overlapping {
+            self.schema_notes.push(format!(
+                "SQL schema object {object} is modified both by top-level SQL files and by migration files; their relative application order is ambiguous"
+            ));
+        }
         self.router_notes.sort();
         self.router_notes.dedup();
         if !self.router_notes.is_empty() {
@@ -199,6 +227,23 @@ impl Accumulator {
             security_definer_functions: security_definer_functions.into_iter().collect(),
         }
     }
+}
+
+fn ensure_table<'a>(
+    tables: &'a mut BTreeMap<String, TableSchema>,
+    name: &str,
+    span: &SourceSpan,
+) -> &'a mut TableSchema {
+    tables
+        .entry(name.to_string())
+        .or_insert_with(|| TableSchema {
+            name: name.to_string(),
+            columns: Vec::new(),
+            rls_enabled: false,
+            rls_forced: false,
+            policies: Vec::new(),
+            span: span.clone(),
+        })
 }
 
 fn rename_may_target(from: &FunctionIdentity, existing: &FunctionIdentity) -> bool {

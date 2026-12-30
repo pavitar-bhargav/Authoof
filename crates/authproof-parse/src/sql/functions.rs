@@ -5,8 +5,8 @@
 //! overloads and schema-qualified functions can exist side by side.
 
 use sqlparser::ast::{
-    AlterFunction, AlterFunctionAction, AlterFunctionKind, AlterFunctionOperation, CreateFunction,
-    DropFunction, FunctionSecurity, Ident, ObjectName, OperateFunctionArg,
+    AlterFunction, AlterFunctionAction, AlterFunctionKind, AlterFunctionOperation, ArgMode,
+    CreateFunction, DropFunction, FunctionSecurity, Ident, ObjectName, OperateFunctionArg,
 };
 
 /// The identity PostgreSQL uses to resolve a function.
@@ -100,6 +100,7 @@ fn identity(name: &ObjectName, args: Option<&[OperateFunctionArg]>) -> Option<Fu
     let args = args
         .unwrap_or(&[])
         .iter()
+        .filter(|arg| !matches!(arg.mode, Some(ArgMode::Out)))
         .map(|arg| canonical_type(&arg.data_type.to_string()))
         .collect();
     Some(FunctionIdentity {

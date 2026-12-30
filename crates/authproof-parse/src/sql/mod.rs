@@ -6,4 +6,4 @@ mod split;
 mod statements;
 
 pub(crate) use functions::{FunctionChange, FunctionIdentity, args_may_overlap};
-pub(crate) use statements::{PolicyChange, SqlExtraction, TableDelta, extract_file};
+pub(crate) use statements::{PolicyChange, SqlExtraction, TableDelta, TableEvent, extract_file};

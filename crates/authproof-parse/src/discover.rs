@@ -13,7 +13,7 @@ use tree_sitter::Node;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::python::{self, ast};
-use crate::sql;
+use crate::sql::{self, TableEvent};
 use crate::{ParseError, ParseOptions};
 
 const TENANT_COLUMNS: &[&str] = &[
@@ -112,13 +112,22 @@ pub fn discover_project(root: &Path) -> Result<ProjectDiscovery, ParseError> {
                     rls_enabled: false,
                 });
             entry.source = TableSource::Sql;
-            for column in table.columns {
-                if !entry.columns.contains(&column) {
-                    entry.columns.push(column);
+            for event in table.events {
+                match event {
+                    TableEvent::Create { columns } => {
+                        for column in columns {
+                            if !entry.columns.contains(&column) {
+                                entry.columns.push(column);
+                            }
+                        }
+                    }
+                    TableEvent::Drop => {
+                        entry.columns.clear();
+                        entry.rls_enabled = false;
+                    }
+                    TableEvent::SetRlsEnabled(enabled) => entry.rls_enabled = enabled,
+                    TableEvent::SetRlsForced(_) | TableEvent::Policy(_) => {}
                 }
-            }
-            if let Some(enabled) = table.rls_enabled {
-                entry.rls_enabled = enabled;
             }
         }
     }

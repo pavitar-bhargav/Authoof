@@ -92,11 +92,47 @@ pub(crate) fn sql_function_references(sql: &str) -> Vec<String> {
             }
             continue;
         }
+        if bytes[index] == b'"' {
+            let (name, next) = quoted_identifier(sql, index);
+            index = next;
+            let mut lookahead = index;
+            while lookahead < bytes.len() && bytes[lookahead].is_ascii_whitespace() {
+                lookahead += 1;
+            }
+            if let Some(name) = name {
+                if lookahead < bytes.len() && bytes[lookahead] == b'(' {
+                    result.push(name.to_ascii_lowercase());
+                }
+            }
+            continue;
+        }
         index += 1;
     }
     result.sort();
     result.dedup();
     result
+}
+
+fn quoted_identifier(sql: &str, start: usize) -> (Option<String>, usize) {
+    let bytes = sql.as_bytes();
+    let mut index = start + 1;
+    let mut value = String::new();
+    while index < bytes.len() {
+        if bytes[index] == b'"' {
+            if bytes.get(index + 1) == Some(&b'"') {
+                value.push('"');
+                index += 2;
+                continue;
+            }
+            return (Some(value), index + 1);
+        }
+        let Some(character) = sql[index..].chars().next() else {
+            break;
+        };
+        value.push(character);
+        index += character.len_utf8();
+    }
+    (None, index)
 }
 
 fn is_dangerous_set(lower: &str) -> bool {
