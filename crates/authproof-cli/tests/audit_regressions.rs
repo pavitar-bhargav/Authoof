@@ -748,3 +748,41 @@ def get_dynamic(
     assert_not_proven_safe(&outcome);
     assert_unmodeled_contains(&outcome, "route path is not a string literal");
 }
+
+#[test]
+fn cross_file_router_cannot_be_proven_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("routers.py"),
+        "\
+from fastapi import APIRouter
+
+router = APIRouter(prefix=\"/invoices\")
+
+@router.get(\"/{invoice_id}\")
+def get_invoice(invoice_id: int):
+    return {}
+",
+    )
+    .unwrap();
+    let app = app_source(
+        "from routers import router as invoice_router\n",
+        "\
+app.include_router(
+    invoice_router,
+    prefix=\"/api\",
+    dependencies=[Depends(get_current_user)],
+)
+",
+    );
+    fs::write(dir.path().join("app.py"), app).unwrap();
+    fs::write(dir.path().join("schema.sql"), BASE_SCHEMA).unwrap();
+    let policy = PolicySpec::from_str(BASE_POLICY).unwrap();
+    let workspace = parse_workspace(dir.path(), &policy).unwrap();
+    let report = verify_workspace(&workspace, &policy).unwrap();
+    assert_eq!(report.verdicts.len(), 1);
+    assert_eq!(report.verdicts[0].endpoint_id, "GET /invoices/{invoice_id}");
+    let outcome = report.verdicts[0].outcome.clone();
+    assert_not_proven_safe(&outcome);
+    assert_unmodeled_contains(&outcome, "cross-file or dynamic router mounting");
+}

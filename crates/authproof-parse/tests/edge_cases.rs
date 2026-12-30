@@ -859,3 +859,85 @@ def dynamic_methods():
         .unwrap();
     assert_eq!(dynamic_methods.method, HttpMethod::Any);
 }
+
+#[test]
+fn router_mounted_multiple_times_yields_each_mount() {
+    let workspace = Workspace::new("router-repeated-mounts");
+    workspace.write(
+        "app.py",
+        "\
+from fastapi import APIRouter, Depends, FastAPI
+
+app = FastAPI()
+router = APIRouter(prefix=\"/v1\")
+
+@router.get(\"/items\")
+def list_items():
+    return []
+
+app.include_router(router, prefix=\"/public\")
+app.include_router(router, prefix=\"/admin\", dependencies=[Depends(require_admin)])
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    let ids: Vec<&str> = ir
+        .endpoints
+        .iter()
+        .map(|endpoint| endpoint.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["GET /admin/v1/items", "GET /public/v1/items"]);
+    let admin = ir
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.id == "GET /admin/v1/items")
+        .unwrap();
+    assert_eq!(
+        admin.guards,
+        vec![AuthGuard::RequiresRole(vec!["admin".to_owned()])]
+    );
+    let public = ir
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.id == "GET /public/v1/items")
+        .unwrap();
+    assert_eq!(public.guards, Vec::<AuthGuard>::new());
+}
+
+#[test]
+fn cross_file_router_include_marks_router_endpoints_unmodeled() {
+    let workspace = Workspace::new("cross-file-router");
+    workspace.write(
+        "routers.py",
+        "\
+from fastapi import APIRouter
+
+router = APIRouter(prefix=\"/invoices\")
+
+@router.get(\"/{invoice_id}\")
+def get_invoice(invoice_id: int):
+    return {}
+",
+    );
+    workspace.write(
+        "main.py",
+        "\
+from fastapi import Depends, FastAPI
+from routers import router as invoice_router
+
+app = FastAPI()
+app.include_router(invoice_router, prefix=\"/api\", dependencies=[Depends(get_current_user)])
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.endpoints.len(), 1);
+    let endpoint = &ir.endpoints[0];
+    assert_eq!(endpoint.handler_name, "get_invoice");
+    assert!(
+        endpoint
+            .unmodeled_notes
+            .iter()
+            .any(|note| note.contains("include_router target `invoice_router`")),
+        "cross-file include must be flagged: {:?}",
+        endpoint.unmodeled_notes
+    );
+}

@@ -305,7 +305,8 @@ fn is_ignored_directory(entry: &DirEntry, root: &Path, options: &ParseOptions) -
 
 #[derive(Default)]
 struct FileExtraction {
-    endpoints: Vec<EndpointIr>,
+    endpoints: Vec<python::ExtractedEndpoint>,
+    router_notes: Vec<String>,
     tables: Vec<TableDelta>,
     security_definer_functions: Vec<String>,
 }
@@ -317,9 +318,10 @@ fn extract_file(file: &SourceFile, policy: &PolicySpec) -> Result<FileExtraction
     })?;
     match file.kind {
         SourceKind::Python => {
-            let endpoints = python::extract_file(&file.relative, &source, policy)?;
+            let extraction = python::extract_file_detailed(&file.relative, &source, policy)?;
             Ok(FileExtraction {
-                endpoints,
+                endpoints: extraction.endpoints,
+                router_notes: extraction.unresolved_includes,
                 ..FileExtraction::default()
             })
         }
@@ -339,7 +341,8 @@ fn extract_file(file: &SourceFile, policy: &PolicySpec) -> Result<FileExtraction
 
 #[derive(Default)]
 struct Accumulator {
-    endpoints: Vec<EndpointIr>,
+    endpoints: Vec<python::ExtractedEndpoint>,
+    router_notes: Vec<String>,
     tables: BTreeMap<String, TableSchema>,
     security_definer_functions: Vec<String>,
 }
@@ -347,6 +350,7 @@ struct Accumulator {
 impl Accumulator {
     fn add(&mut self, extraction: FileExtraction) {
         self.endpoints.extend(extraction.endpoints);
+        self.router_notes.extend(extraction.router_notes);
         for table in extraction.tables {
             self.merge_table(table);
         }
@@ -384,7 +388,29 @@ impl Accumulator {
     }
 
     fn finish(mut self) -> WorkspaceIr {
-        self.endpoints.sort_by(|left, right| {
+        self.router_notes.sort();
+        self.router_notes.dedup();
+        if !self.router_notes.is_empty() {
+            // A router included from another module cannot be resolved from
+            // per-file syntax, so every router-backed endpoint is conservatively
+            // left unmodeled until cross-file resolution exists.
+            for extracted in &mut self.endpoints {
+                if !extracted.router_backed {
+                    continue;
+                }
+                for note in &self.router_notes {
+                    if !extracted.endpoint.unmodeled_notes.contains(note) {
+                        extracted.endpoint.unmodeled_notes.push(note.clone());
+                    }
+                }
+            }
+        }
+        let mut endpoints: Vec<EndpointIr> = self
+            .endpoints
+            .into_iter()
+            .map(|extracted| extracted.endpoint)
+            .collect();
+        endpoints.sort_by(|left, right| {
             left.span
                 .file
                 .cmp(&right.span.file)
@@ -395,7 +421,7 @@ impl Accumulator {
         self.security_definer_functions.sort();
         self.security_definer_functions.dedup();
         WorkspaceIr {
-            endpoints: self.endpoints,
+            endpoints,
             tables: self.tables.into_values().collect(),
             security_definer_functions: self.security_definer_functions,
         }

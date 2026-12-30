@@ -10,6 +10,8 @@ mod guc;
 mod params;
 mod predicate;
 mod routes;
+
+pub(crate) use routes::ExtractedEndpoint;
 mod service;
 
 use std::path::Path;
@@ -25,6 +27,21 @@ pub(crate) fn extract_file(
     source: &str,
     policy: &PolicySpec,
 ) -> Result<Vec<EndpointIr>, ParseError> {
+    let extraction = extract_file_detailed(path, source, policy)?;
+    Ok(extraction
+        .endpoints
+        .into_iter()
+        .map(|extracted| extracted.endpoint)
+        .collect())
+}
+
+/// Parse one Python source file and retain router metadata for workspace-level
+/// soundness checks.
+pub(crate) fn extract_file_detailed(
+    path: &Path,
+    source: &str,
+    policy: &PolicySpec,
+) -> Result<routes::RouteExtraction, ParseError> {
     let tree = parse_tree(path, source)?;
     let ctx = context::build(tree.root_node(), source, path.to_path_buf(), policy);
     Ok(routes::extract(tree.root_node(), &ctx))
