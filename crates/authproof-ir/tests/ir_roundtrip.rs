@@ -198,6 +198,7 @@ fn tables_and_workspace_roundtrip() {
         )),
         with_check_expr: None,
         is_permissive: true,
+        roles: Vec::new(),
         span: SourceSpan {
             file: PathBuf::from("schema.sql"),
             line: 14,

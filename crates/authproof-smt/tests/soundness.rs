@@ -45,6 +45,7 @@ fn opaque_rls_predicate_is_unmodeled() {
         using_expr: Some(opaque.clone()),
         with_check_expr: Some(opaque),
         is_permissive: true,
+        roles: Vec::new(),
         span: span(),
     };
     let access = access(
@@ -193,6 +194,7 @@ fn rls_bypass_violation_is_reported_despite_opaque_filter() {
         )),
         with_check_expr: None,
         is_permissive: true,
+        roles: Vec::new(),
         span: span(),
     };
     let access = access(
@@ -355,6 +357,7 @@ fn unbound_rls_guc_is_unmodeled_unless_trusted() {
         )),
         with_check_expr: None,
         is_permissive: true,
+        roles: Vec::new(),
         span: span(),
     };
     let access = access(

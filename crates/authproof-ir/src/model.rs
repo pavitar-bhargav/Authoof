@@ -161,6 +161,9 @@ pub struct RlsPolicy {
     pub using_expr: Option<Predicate>,
     pub with_check_expr: Option<Predicate>,
     pub is_permissive: bool,
+    /// Roles the policy applies to; empty means `PUBLIC` (all roles).
+    #[serde(default)]
+    pub roles: Vec<String>,
     pub span: SourceSpan,
 }
 

@@ -7,7 +7,7 @@ use authproof_ir::{Predicate, QueryOp, RlsPolicy, SourceSpan};
 use sqlparser::ast::{
     AlterFunctionAction, AlterFunctionKind, AlterFunctionOperation, AlterPolicyOperation,
     AlterTableOperation, CreatePolicyCommand, CreatePolicyType, FunctionSecurity, ObjectName,
-    Statement,
+    Owner, Statement,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -45,6 +45,7 @@ pub(crate) enum PolicyChange {
         name: String,
         using_expr: Option<Predicate>,
         with_check_expr: Option<Predicate>,
+        roles: Option<Vec<String>>,
         span: SourceSpan,
     },
 }
@@ -186,6 +187,7 @@ fn apply_create_policy(
         using_expr,
         with_check_expr,
         is_permissive,
+        roles: policy_roles(policy.to.as_deref()),
         span,
     }));
 }
@@ -209,7 +211,9 @@ fn apply_alter_policy(
             });
         }
         AlterPolicyOperation::Apply {
-            using, with_check, ..
+            to,
+            using,
+            with_check,
         } => {
             let using_expr = using
                 .as_ref()
@@ -221,6 +225,7 @@ fn apply_alter_policy(
                 name: alter.name.value.clone(),
                 using_expr,
                 with_check_expr,
+                roles: to.as_deref().map(|owners| policy_roles(Some(owners))),
                 span,
             });
         }
@@ -318,6 +323,25 @@ fn object_name_last(name: &ObjectName) -> Option<String> {
         .iter()
         .rev()
         .find_map(|part| part.as_ident().map(|ident| ident.value.clone()))
+}
+
+fn policy_roles(to: Option<&[Owner]>) -> Vec<String> {
+    let Some(owners) = to else {
+        return Vec::new();
+    };
+    let mut roles: Vec<String> = owners
+        .iter()
+        .map(|owner| match owner {
+            Owner::Ident(ident) => ident.value.clone(),
+            Owner::CurrentRole => "CURRENT_ROLE".to_owned(),
+            Owner::CurrentUser => "CURRENT_USER".to_owned(),
+            Owner::SessionUser => "SESSION_USER".to_owned(),
+        })
+        .collect();
+    if roles.iter().any(|role| role.eq_ignore_ascii_case("public")) {
+        roles.clear();
+    }
+    roles
 }
 
 fn chunk_span(chunk: &SqlChunk<'_>, path: &Path) -> SourceSpan {

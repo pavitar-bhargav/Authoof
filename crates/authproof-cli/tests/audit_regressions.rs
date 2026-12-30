@@ -905,3 +905,28 @@ ALTER FUNCTION bump() SECURITY DEFINER;
         "references SECURITY DEFINER function 'bump' which may bypass RLS",
     );
 }
+
+#[test]
+fn role_scoped_rls_policy_is_unmodeled_not_safe() {
+    let app = app_source(
+        "",
+        "\
+@app.get(\"/api/notes/{note_id}\")
+def get_note(
+    note_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return db.execute(select(Note).where(Note.id == note_id)).scalar_one_or_none()
+",
+    );
+    let schema = BASE_SCHEMA
+        .replace(
+            "CREATE POLICY notes_tenant_isolation ON notes\n    USING (org_id = current_setting('app.tenant_id')::int)\n    WITH CHECK (org_id = current_setting('app.tenant_id')::int);",
+            "CREATE POLICY notes_tenant_isolation ON notes TO app_user\n    USING (true)\n    WITH CHECK (true);",
+        );
+    assert!(schema.contains("TO app_user"));
+    let (_, outcome) = verify(&app, &schema, BASE_POLICY);
+    assert_not_proven_safe(&outcome);
+    assert_unmodeled_contains(&outcome, "targets specific role(s) [app_user]");
+}

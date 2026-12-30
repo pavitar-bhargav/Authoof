@@ -269,6 +269,29 @@ fn resolve_access_gucs(
     (access_gucs_resolved, rls_gucs_resolved)
 }
 
+fn report_role_scoped_policies(
+    schema: Option<&TableSchema>,
+    access: &DataAccess,
+    plan: &mut CompiledEndpoint,
+) {
+    let Some(schema) = schema else { return };
+    if !schema.rls_enabled || access.uses_service_role {
+        return;
+    }
+    for policy in schema.policies.iter().filter(|policy| {
+        policy.table == schema.name
+            && (policy.command == access.op || policy.command == QueryOp::All)
+            && !policy.roles.is_empty()
+    }) {
+        plan.push_issue(format!(
+            "RLS policy `{}` on `{}` targets specific role(s) [{}]; role-scoped policies cannot be modeled soundly",
+            policy.name,
+            schema.name,
+            policy.roles.join(", ")
+        ));
+    }
+}
+
 fn compile_access(
     endpoint: &EndpointIr,
     ctx: &SymbolicContext<'_>,
@@ -282,6 +305,7 @@ fn compile_access(
     let schema = ctx.table_schema(&access.table);
     let (access_gucs_resolved, rls_gucs_resolved) =
         resolve_access_gucs(ctx, access, schema, &location, plan);
+    report_role_scoped_policies(schema, access, plan);
     if access.is_raw_dynamic_sql {
         plan.push_issue(format!(
             "raw dynamic SQL access to `{}` at {location} cannot be modeled soundly",

@@ -320,6 +320,7 @@ fn tenant_policy(name: &str, table: &str) -> RlsPolicy {
         using_expr: Some(expression.clone()),
         with_check_expr: Some(expression),
         is_permissive: true,
+        roles: Vec::new(),
         span: SourceSpan {
             file: PathBuf::from("schema.sql"),
             line: 16,

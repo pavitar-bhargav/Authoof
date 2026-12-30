@@ -1086,3 +1086,24 @@ ALTER POLICY tenant ON invoices USING (true);
         Some(Predicate::Const(true))
     );
 }
+
+#[test]
+fn policy_role_targets_are_preserved_and_public_means_all_roles() {
+    let workspace = Workspace::new("policy-roles");
+    workspace.write(
+        "schema.sql",
+        "\
+CREATE TABLE invoices (id integer, org_id integer);
+CREATE POLICY app_only ON invoices TO app_user USING (org_id = 1);
+CREATE POLICY everyone ON invoices TO PUBLIC USING (org_id = 1);
+ALTER POLICY app_only ON invoices TO member, admin USING (org_id = 1);
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    let policies = &ir.tables[0].policies;
+    assert_eq!(policies.len(), 2);
+    let app_only = policies.iter().find(|p| p.name == "app_only").unwrap();
+    assert_eq!(app_only.roles, vec!["member", "admin"]);
+    let everyone = policies.iter().find(|p| p.name == "everyone").unwrap();
+    assert_eq!(everyone.roles, Vec::<String>::new());
+}

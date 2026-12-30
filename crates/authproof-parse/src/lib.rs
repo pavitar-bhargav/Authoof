@@ -476,6 +476,7 @@ fn apply_policy_change(table: &mut TableSchema, change: PolicyChange) {
             name,
             using_expr,
             with_check_expr,
+            roles,
             span,
         } => {
             if let Some(policy) = table.policies.iter_mut().find(|policy| policy.name == name) {
@@ -484,6 +485,9 @@ fn apply_policy_change(table: &mut TableSchema, change: PolicyChange) {
                 }
                 if let Some(expr) = with_check_expr {
                     policy.with_check_expr = Some(expr);
+                }
+                if let Some(roles) = roles {
+                    policy.roles = roles;
                 }
                 policy.span = span;
             }

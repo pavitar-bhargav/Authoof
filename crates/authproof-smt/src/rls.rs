@@ -20,6 +20,13 @@ pub(crate) fn effective_rls_expr(
     for policy in schema.policies.iter().filter(|policy| {
         policy.table == schema.name && (policy.command == op || policy.command == QueryOp::All)
     }) {
+        if !policy.roles.is_empty() {
+            return Err(format!(
+                "RLS policy `{}` targets role(s) {}",
+                policy.name,
+                policy.roles.join(", ")
+            ));
+        }
         let expression = policy_expression(builder, policy, op)?;
         if policy.is_permissive {
             permissive.push(expression);
@@ -95,6 +102,7 @@ mod tests {
             using_expr: using,
             with_check_expr: None,
             is_permissive: permissive,
+            roles: Vec::new(),
             span: SourceSpan {
                 file: PathBuf::from("schema.sql"),
                 line: 1,
