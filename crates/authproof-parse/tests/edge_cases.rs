@@ -766,3 +766,96 @@ def get_invoice(invoice_id: int, user=Depends(get_current_user)):
     assert_eq!(endpoint.method, HttpMethod::Get);
     assert_eq!(endpoint.path, "/invoices/{invoice_id}");
 }
+
+#[test]
+fn head_options_trace_decorators_are_modeled() {
+    let workspace = Workspace::new("head-options-trace");
+    workspace.write(
+        "app.py",
+        "\
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.head(\"/ping\")
+def head_ping():
+    return {}
+
+@app.options(\"/ping\")
+def options_ping():
+    return {}
+
+@app.trace(\"/ping\")
+def trace_ping():
+    return {}
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    let ids: Vec<&str> = ir
+        .endpoints
+        .iter()
+        .map(|endpoint| endpoint.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["HEAD /ping", "OPTIONS /ping", "TRACE /ping"]);
+    let methods: Vec<HttpMethod> = ir
+        .endpoints
+        .iter()
+        .map(|endpoint| endpoint.method)
+        .collect();
+    assert_eq!(
+        methods,
+        vec![HttpMethod::Head, HttpMethod::Options, HttpMethod::Trace]
+    );
+}
+
+#[test]
+fn dynamic_route_path_and_router_prefix_are_unmodeled_not_dropped() {
+    let workspace = Workspace::new("dynamic-route-metadata");
+    workspace.write(
+        "app.py",
+        "\
+from fastapi import APIRouter, FastAPI
+
+app = FastAPI()
+router = APIRouter(prefix=get_prefix())
+
+@router.get(PATH)
+def dynamic_path():
+    return {}
+
+@app.api_route(\"/dynamic-methods\", methods=get_methods())
+def dynamic_methods():
+    return {}
+",
+    );
+    let ir = workspace.parse(POLICY_YAML).unwrap();
+    assert_eq!(ir.endpoints.len(), 2);
+    let dynamic_path = ir
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.handler_name == "dynamic_path")
+        .unwrap();
+    assert_eq!(dynamic_path.method, HttpMethod::Get);
+    assert!(
+        dynamic_path
+            .unmodeled_notes
+            .iter()
+            .any(|note| note.contains("route path is not a string literal")),
+        "dynamic path must be Unmodeled: {:?}",
+        dynamic_path.unmodeled_notes
+    );
+    assert!(
+        dynamic_path
+            .unmodeled_notes
+            .iter()
+            .any(|note| note.contains("APIRouter prefix is not a string literal")),
+        "dynamic prefix must be Unmodeled: {:?}",
+        dynamic_path.unmodeled_notes
+    );
+    let dynamic_methods = ir
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.handler_name == "dynamic_methods")
+        .unwrap();
+    assert_eq!(dynamic_methods.method, HttpMethod::Any);
+}

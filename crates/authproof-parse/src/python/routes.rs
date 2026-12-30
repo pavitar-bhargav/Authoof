@@ -13,6 +13,7 @@ use super::guards;
 struct RouterDef {
     prefix: String,
     guards: Vec<AuthGuard>,
+    notes: Vec<String>,
 }
 
 struct IncludeEdge {
@@ -20,6 +21,7 @@ struct IncludeEdge {
     child: String,
     prefix: String,
     guards: Vec<AuthGuard>,
+    notes: Vec<String>,
 }
 
 struct RouteDecorator {
@@ -27,6 +29,7 @@ struct RouteDecorator {
     path: String,
     router: String,
     guards: Vec<AuthGuard>,
+    notes: Vec<String>,
 }
 
 /// Extract every decorated `FastAPI` route handler in one module.
@@ -57,7 +60,7 @@ pub(crate) fn extract<'a>(root: Node<'a>, ctx: &ModuleCtx<'a>) -> Vec<EndpointIr
             continue;
         };
         for route in decorators {
-            let (router_prefix, router_guards) =
+            let (router_prefix, router_guards, router_notes) =
                 resolve_router(&route.router, &routers, &includes, &mut HashSet::new());
             let full_path = join_path(&router_prefix, &route.path);
             let path_params = path_parameters(&full_path);
@@ -74,6 +77,17 @@ pub(crate) fn extract<'a>(root: Node<'a>, ctx: &ModuleCtx<'a>) -> Vec<EndpointIr
                 }
             }
             let analysis = Analyzer::analyze_handler(definition, &mut env, ctx);
+            let mut notes = Vec::new();
+            for note in route
+                .notes
+                .iter()
+                .chain(router_notes.iter())
+                .chain(analysis.notes.iter())
+            {
+                if !notes.contains(note) {
+                    notes.push(note.clone());
+                }
+            }
             for method in route.methods {
                 let id = format!("{} {}", method_label(method), full_path);
                 endpoints.push(EndpointIr {
@@ -84,7 +98,7 @@ pub(crate) fn extract<'a>(root: Node<'a>, ctx: &ModuleCtx<'a>) -> Vec<EndpointIr
                     guards: endpoint_guards.clone(),
                     accesses: analysis.accesses.clone(),
                     span: ast::span(definition, &ctx.file),
-                    unmodeled_notes: analysis.notes.clone(),
+                    unmodeled_notes: notes.clone(),
                     session_gucs: analysis.session_gucs.clone(),
                     referenced_functions: analysis.referenced_functions.clone(),
                 });
@@ -119,15 +133,18 @@ fn collect_routers<'a>(root: Node<'a>, ctx: &ModuleCtx<'a>) -> HashMap<String, R
         if !matches!(callee.as_str(), "APIRouter" | "FastAPI") {
             return;
         }
-        let prefix = ast::keyword_value(right, "prefix", ctx.source)
-            .and_then(|value| ast::string_literal(value, ctx.source))
-            .unwrap_or_default();
+        let mut notes = Vec::new();
+        let prefix = static_prefix(right, ctx, "APIRouter", &mut notes);
         let guards = ast::keyword_value(right, "dependencies", ctx.source)
             .map(|value| guards::guards_from_dependencies_value(value, ctx.source, ctx.policy))
             .unwrap_or_default();
         routers.insert(
             ast::text(left, ctx.source).to_string(),
-            RouterDef { prefix, guards },
+            RouterDef {
+                prefix,
+                guards,
+                notes,
+            },
         );
     });
     routers
@@ -158,9 +175,8 @@ fn collect_includes<'a>(root: Node<'a>, ctx: &ModuleCtx<'a>) -> Vec<IncludeEdge>
         if child_node.kind() != "identifier" {
             return;
         }
-        let prefix = ast::keyword_value(node, "prefix", ctx.source)
-            .and_then(|value| ast::string_literal(value, ctx.source))
-            .unwrap_or_default();
+        let mut notes = Vec::new();
+        let prefix = static_prefix(node, ctx, "include_router", &mut notes);
         let guards = ast::keyword_value(node, "dependencies", ctx.source)
             .map(|value| guards::guards_from_dependencies_value(value, ctx.source, ctx.policy))
             .unwrap_or_default();
@@ -169,6 +185,7 @@ fn collect_includes<'a>(root: Node<'a>, ctx: &ModuleCtx<'a>) -> Vec<IncludeEdge>
             child: ast::text(child_node, ctx.source).to_string(),
             prefix,
             guards,
+            notes,
         });
     });
     includes
@@ -179,20 +196,33 @@ fn resolve_router(
     routers: &HashMap<String, RouterDef>,
     includes: &[IncludeEdge],
     visiting: &mut HashSet<String>,
-) -> (String, Vec<AuthGuard>) {
-    let (base_prefix, base_guards) = routers
-        .get(name)
-        .map(|router| (router.prefix.clone(), router.guards.clone()))
-        .unwrap_or_default();
+) -> (String, Vec<AuthGuard>, Vec<String>) {
+    let Some(router) = routers.get(name) else {
+        return (
+            String::new(),
+            Vec::new(),
+            vec![format!(
+                "router `{name}` is not defined in this module; prefix and dependencies cannot be resolved"
+            )],
+        );
+    };
+    let base_prefix = router.prefix.clone();
+    let base_guards = router.guards.clone();
+    let base_notes = router.notes.clone();
     if !visiting.insert(name.to_string()) {
-        return (base_prefix, base_guards);
+        return (
+            base_prefix,
+            base_guards,
+            vec![format!("cyclic include_router involving `{name}`")],
+        );
     }
     let edge = includes.iter().find(|edge| edge.child == name);
     let Some(edge) = edge else {
         visiting.remove(name);
-        return (base_prefix, base_guards);
+        return (base_prefix, base_guards, base_notes);
     };
-    let (parent_prefix, parent_guards) = resolve_router(&edge.parent, routers, includes, visiting);
+    let (parent_prefix, parent_guards, parent_notes) =
+        resolve_router(&edge.parent, routers, includes, visiting);
     visiting.remove(name);
     let prefix = join_path(&join_path(&parent_prefix, &edge.prefix), &base_prefix);
     let mut guards = parent_guards;
@@ -201,7 +231,31 @@ fn resolve_router(
             guards.push(guard);
         }
     }
-    (prefix, guards)
+    let mut notes = parent_notes;
+    for note in edge.notes.iter().chain(base_notes.iter()) {
+        if !notes.contains(note) {
+            notes.push(note.clone());
+        }
+    }
+    (prefix, guards, notes)
+}
+
+fn static_prefix(
+    call: Node<'_>,
+    ctx: &ModuleCtx<'_>,
+    owner: &str,
+    notes: &mut Vec<String>,
+) -> String {
+    let Some(value) = ast::keyword_value(call, "prefix", ctx.source) else {
+        return String::new();
+    };
+    if let Some(prefix) = ast::string_literal(value, ctx.source) {
+        return prefix;
+    }
+    notes.push(format!(
+        "{owner} prefix is not a string literal and cannot be modeled statically"
+    ));
+    String::new()
 }
 
 fn collect_route_decorators<'a>(decorated: Node<'a>, ctx: &ModuleCtx<'a>) -> Vec<RouteDecorator> {
@@ -231,11 +285,25 @@ fn collect_route_decorators<'a>(decorated: Node<'a>, ctx: &ModuleCtx<'a>) -> Vec
         let Some(methods) = decorator_methods(attribute, expression, ctx) else {
             continue;
         };
-        let path = ast::positional_args(expression)
+        let path_node = ast::positional_args(expression)
             .into_iter()
             .next()
-            .and_then(|path| ast::string_literal(path, ctx.source))
-            .unwrap_or_default();
+            .or_else(|| ast::keyword_value(expression, "path", ctx.source));
+        let mut notes = Vec::new();
+        let path = if let Some(node) = path_node {
+            if let Some(path) = ast::string_literal(node, ctx.source) {
+                path
+            } else {
+                notes.push(
+                    "route path is not a string literal and cannot be modeled statically"
+                        .to_owned(),
+                );
+                String::new()
+            }
+        } else {
+            notes.push("route decorator has no static path argument".to_owned());
+            String::new()
+        };
         let decorator_guards = ast::keyword_value(expression, "dependencies", ctx.source)
             .map(|value| guards::guards_from_dependencies_value(value, ctx.source, ctx.policy))
             .unwrap_or_default();
@@ -244,6 +312,7 @@ fn collect_route_decorators<'a>(decorated: Node<'a>, ctx: &ModuleCtx<'a>) -> Vec
             path,
             router: ast::text(router_node, ctx.source).to_string(),
             guards: decorator_guards,
+            notes,
         });
     }
     routes
@@ -260,8 +329,18 @@ fn decorator_methods(
             return Some(vec![HttpMethod::Get]);
         };
         let names = ast::string_sequence(methods_node, ctx.source);
-        let methods: Vec<HttpMethod> = names.iter().filter_map(|name| parse_method(name)).collect();
-        if methods.is_empty() {
+        let mut methods = Vec::new();
+        let mut unparsed = names.is_empty();
+        for name in &names {
+            match parse_method(name) {
+                Some(method) if !methods.contains(&method) => methods.push(method),
+                Some(_) => {}
+                None => unparsed = true,
+            }
+        }
+        if unparsed {
+            // A dynamic or partially unknown method list is modeled as every method so
+            // route rules still apply; dropping it would silently skip checks.
             return Some(vec![HttpMethod::Any]);
         }
         return Some(methods);
@@ -276,6 +355,9 @@ fn parse_method(name: &str) -> Option<HttpMethod> {
         "put" => Some(HttpMethod::Put),
         "patch" => Some(HttpMethod::Patch),
         "delete" => Some(HttpMethod::Delete),
+        "head" => Some(HttpMethod::Head),
+        "options" => Some(HttpMethod::Options),
+        "trace" => Some(HttpMethod::Trace),
         _ => None,
     }
 }
@@ -287,6 +369,9 @@ fn method_label(method: HttpMethod) -> &'static str {
         HttpMethod::Put => "PUT",
         HttpMethod::Patch => "PATCH",
         HttpMethod::Delete => "DELETE",
+        HttpMethod::Head => "HEAD",
+        HttpMethod::Options => "OPTIONS",
+        HttpMethod::Trace => "TRACE",
         HttpMethod::Any => "ANY",
     }
 }

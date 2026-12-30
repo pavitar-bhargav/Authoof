@@ -48,6 +48,9 @@ fn http_methods_roundtrip_with_uppercase_wire_names() {
         (HttpMethod::Put, "PUT"),
         (HttpMethod::Patch, "PATCH"),
         (HttpMethod::Delete, "DELETE"),
+        (HttpMethod::Head, "HEAD"),
+        (HttpMethod::Options, "OPTIONS"),
+        (HttpMethod::Trace, "TRACE"),
         (HttpMethod::Any, "ANY"),
     ];
 

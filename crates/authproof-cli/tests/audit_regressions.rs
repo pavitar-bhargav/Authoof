@@ -728,3 +728,23 @@ def get_invoices(
     assert_eq!(workspace.endpoints[0].id, "GET /api/invoices");
     assert_violation(&outcome, "tenant-isolation");
 }
+
+#[test]
+fn dynamic_route_path_is_unmodeled_not_proven_safe() {
+    let app = app_source(
+        "",
+        "\
+ROUTE_PATH = \"/api/dynamic\"
+
+@app.get(ROUTE_PATH)
+def get_dynamic(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return db.execute(select(Invoice).where(Invoice.org_id == user.org_id)).all()
+",
+    );
+    let (_, outcome) = verify(&app, BASE_SCHEMA, BASE_POLICY);
+    assert_not_proven_safe(&outcome);
+    assert_unmodeled_contains(&outcome, "route path is not a string literal");
+}
