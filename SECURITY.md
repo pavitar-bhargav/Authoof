@@ -32,6 +32,5 @@ currently flagged unmaintained: `unsafe-libyaml` (RUSTSEC-2024-0449), used by
 available, and maintained Serde YAML forks available at this time either
 depend on the same crate or require a newer Rust toolchain than the project
 supports. Policy files are repository-controlled input, not network input,
-and parsing performs no code execution. Replacing the YAML parser is tracked
-in `PROGRESS.md` as follow-up work once a maintained MSRV-compatible parser is
-available.
+and parsing performs no code execution. Replacing the YAML parser is tracked as
+follow-up work once a maintained MSRV-compatible parser is available.

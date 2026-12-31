@@ -1,6 +1,6 @@
 # Contributing to Authoof
 
-Read [CLAUDE.md](CLAUDE.md) before changing the workspace. The short version: keep the crate dependency graph one-way, never treat unmodeled code as safe, prefer boring minimal code, and keep library errors typed.
+Keep the crate dependency graph one-way, never treat unmodeled code as safe, prefer boring minimal code, and keep library errors typed. All source extraction belongs in `authproof-parse`, all SMT-LIB2 generation and solver interaction belongs in `authproof-smt`, and shared types belong in `authproof-ir`.
 
 ## Local checks
 

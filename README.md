@@ -40,25 +40,36 @@ Proven Safe (UNSAT): 0 | Violations (SAT): 1 | Unmodeled: 0 | Time: 7ms (parse 2
 
 The counter-example is a Z3 model of a real unauthorized access: a `member` belonging to org `1` reads an invoice owned by org `2`.
 
-## 60-second quickstart
+## Quickstart
 
 Prerequisite: `z3` must be on `PATH` (`brew install z3` on macOS, `sudo apt-get install z3` on Debian/Ubuntu, or a release binary from [Z3Prover/z3](https://github.com/Z3Prover/z3/releases)).
 
-Install the CLI (Rust 1.88+ for source builds):
+Draft a policy from the existing routes, tables, roles, and guards, review it as
+described below, and verify against it with `uvx`:
 
 ```sh
-# From a source checkout (always matches the code you are reviewing):
-cargo install --path crates/authproof-cli
-
-# Or, from a published release:
-# uvx authoof --version
-# pip install authoof
+uvx authoof init .
+uvx authoof check .
 ```
 
-Then draft a policy from the existing routes, tables, roles, and guards, review
-it as described below, and verify against it:
+Or install the CLI with `pipx` or `pip`:
 
 ```sh
+pipx install authoof       # or: pip install authoof
+authoof init .
+authoof check .
+```
+
+`authoof` v0.1.2 supports multi-file FastAPI projects: `APIRouter` modules,
+`Annotated` dependencies, models imported from sibling modules, and one-hop
+local service/CRUD helpers.
+
+### Build from source
+
+For a source checkout (Rust 1.88+, always matches the code you are reviewing):
+
+```sh
+cargo install --path crates/authproof-cli --locked
 authoof init .
 authoof check .
 ```
